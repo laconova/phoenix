@@ -253,6 +253,14 @@
 
       // R4e: a stale GLB without an error, while previews can be made at all, is still being rendered
       function brushTileUpdating(b, previews) { return !b.glbFresh && !b.previewError && !(previews && previews.unavailable); }
+      // <v1102-midname>
+      const NAME_MAX = 36;
+      function midEllipsis(s, max) {
+        s = String(s);
+        if (s.length <= max) return s;
+        return s.slice(0, max - 17) + '…' + s.slice(-16);
+      }
+      // </v1102-midname>
       function libTile(opts) {
         const tile = document.createElement('div'); tile.className = 'lib-tile'; tile.dataset.kind = opts.kind;
         Object.entries(opts.dataset || {}).forEach(function (kv) { tile.dataset[kv[0]] = kv[1]; });
@@ -262,7 +270,7 @@
         else { const ph = document.createElement('div'); ph.className = opts.swatch ? 'lib-tile-swatch' : 'lib-tile-ph';
           if (opts.swatch) ph.style.background = opts.swatch; else ph.textContent = opts.placeholder || 'No preview'; poster.appendChild(ph); }
         tile.appendChild(poster);
-        const name = document.createElement('div'); name.className = 'lib-tile-name'; name.textContent = opts.name; name.title = opts.name; tile.appendChild(name);
+        const name = document.createElement('div'); name.className = 'lib-tile-name'; name.textContent = opts.name; name.title = opts.name; if (opts.fullName) name.title = opts.fullName; name.setAttribute('title', opts.fullName || opts.name); name.setAttribute('data-full-name', opts.fullName || opts.name); tile.appendChild(name);
         if (opts.meta != null) { const meta = document.createElement('div'); meta.className = 'lib-tile-meta'; meta.textContent = opts.meta; tile.appendChild(meta); }
         const acts = document.createElement('div'); acts.className = 'lib-tile-actions';
         (opts.actions || []).forEach(function (a) { acts.appendChild(a); }); tile.appendChild(acts); return tile;
@@ -380,8 +388,9 @@
         Object.entries(opts.dataset).forEach(([k, v]) => { el.dataset[k] = v; });
         const nm = document.createElement('span');
         nm.className = 'lib-item-name';
-        nm.textContent = opts.label;
-        el.title = opts.label;
+        const fullName = opts.fullName || opts.label;
+        nm.textContent = opts.kind === 'asset' ? midEllipsis(opts.label, NAME_MAX) : opts.label;   // F4: a long asset name keeps its distinguishing tail
+        el.title = fullName; nm.setAttribute('data-full-name', fullName);
         el.appendChild(nm);
         if (opts.actions && opts.actions.length) {
           const acts = document.createElement('span');
@@ -711,7 +720,7 @@
           renderLibTree(libAssetsBody, items, function (it) { return it.dataset.category; }, LIB_CAT_ORDER, 'no staged assets yet', { grid: true, tileGrid: true, mkItem: function (it) {
             const d = Object.assign({}, it.dataset, { folderKey: it.key });
             const actions = ['blender', 'unreal', 'preview', 'move', 'rename']; if (REMESH_ON) actions.push('remesh'); actions.push('delete');
-            const tile = libTile({ kind: 'asset', name: it.label, dataset: d, poster: '/poster?key=' + encodeURIComponent(it.key) + '&stamp=' + encodeURIComponent(d.posterStamp), meta: d.category + (d.sizeMB === '' ? '' : ' · ' + d.sizeMB + ' MB'), actions: actions.map(libActBtn), onPosterError: renderTilePoster });
+            const tile = libTile({ kind: 'asset', name: midEllipsis(it.label, NAME_MAX), fullName: it.label, dataset: d, poster: '/poster?key=' + encodeURIComponent(it.key) + '&stamp=' + encodeURIComponent(d.posterStamp), meta: d.category + (d.sizeMB === '' ? '' : ' · ' + d.sizeMB + ' MB'), actions: actions.map(libActBtn), onPosterError: renderTilePoster });
             if (Object.prototype.hasOwnProperty.call(remeshBadges, d.category + '/' + d.name)) { const badge = document.createElement('span'); badge.className = 'lib-badge'; badge.textContent = '⟳ ' + remeshBadges[d.category + '/' + d.name] + '%'; tile.appendChild(badge); }
             return tile;
           } });
@@ -741,11 +750,18 @@
         } catch (_) {}
       }
 
+      // <v1102-matprev>
+      // v1.10.2 B: Library > Materials shows a Blender-rendered preview (cube behind, sphere + cone in front) per material; the list only READS the state
+      // (opening the section POSTs /materials/previews - see switchLibTab), a click on a ready preview opens it large, 1:1.
+      let matPreviewStatus = { running: false, done: 0 };
+      const MAT_NEEDS_BLENDER = 'Material previews need Blender — Settings → Connections → Blender';
       async function loadMaterials() {
         try {
           const res = await fetch('/materials');
           const data = await res.json();
           const materials = data.materials || [];
+          const previews = data.previews || {};
+          if (typeof previews.done === 'number') matPreviewStatus = previews; else if (!data.previews) matPreviewStatus = { running: false, done: 0 };   // an answer without any status = nothing known
           libMaterialsBody.innerHTML = '';
           if (materials.length === 0) {
             const empty = document.createElement('div');
@@ -754,15 +770,78 @@
             libMaterialsBody.appendChild(empty);
             return;
           }
+          const noBlender = !!previews.unavailable;
+          if (noBlender) {
+            const note = document.createElement('div'); note.className = 'lib-inline-text'; note.setAttribute('role', 'status');
+            note.dataset.hint = 'material-preview-blender'; note.textContent = MAT_NEEDS_BLENDER; libMaterialsBody.appendChild(note);
+          }
           const grid = document.createElement('div'); grid.className = 'lib-tile-grid';
           for (const m of materials) {
             const swatch = m.color ? 'rgb(' + m.color.map(function (v) { return Math.round(v * 255); }).join(',') + ')' : null;
-            grid.appendChild(libTile({ kind: 'material', name: m.name, dataset: { name: m.name }, swatch: swatch, actions: [libActBtn('apply')] }));
+            const st = m.previewState || '';
+            const ready = st === 'ready' && !!m.previewKey;
+            const poster = ready ? '/material-preview?name=' + encodeURIComponent(m.name) + '&key=' + encodeURIComponent(m.previewKey) : null;
+            const tile = libTile({ kind: 'material', name: m.name, dataset: { name: m.name, previewState: st }, poster: poster, swatch: swatch, placeholder: 'No preview yet', actions: [libActBtn('apply')] });
+            const im = tile.querySelector('.lib-tile-poster img');
+            if (im) {
+              im.setAttribute('role', 'button'); im.setAttribute('tabindex', '0'); im.setAttribute('aria-label', 'View ' + m.name + ' large');
+              im.addEventListener('click', function () { openMaterialView(m.name, im.src, im); });
+              im.addEventListener('keydown', function (ev) { if (ev.key === 'Enter' || ev.key === ' ') { if (ev.preventDefault) ev.preventDefault(); openMaterialView(m.name, im.src, im); } });
+            }
+            // ONE reserved status row per tile (empty when ready / no Blender): the tiles never change height when a state appears or goes
+            const line = !noBlender && (st === 'not-rendered' ? 'No preview yet' : st === 'unavailable' ? 'Preview unavailable — ' + readableReply(m.previewError || 'source file not readable') : st === 'queued' ? 'Preview queued' : st === 'rendering' ? 'Rendering preview…' : st === 'failed' ? 'Preview failed — ' + readableReply(m.previewError || 'unknown error') : '');
+            const l = document.createElement('div'); l.className = 'lib-inline-text'; l.setAttribute('role', 'status'); l.dataset.hint = 'material-preview'; l.textContent = line || ''; tile.appendChild(l);
+            grid.appendChild(tile);
           }
           libMaterialsBody.appendChild(grid);
           try { if (typeof libraryPage !== 'undefined' && libraryPage) libraryPage.noteChange('materials'); } catch (_) {}
         } catch (_) {}
       }
+
+      // the large view: ONE overlay (#mat-view) on the body; the image 1:1 (CSS), the overlay scrolls; Close / Esc / a click on the backdrop close it
+      let matViewClose = null, matViewKeyBound = false;
+      function openMaterialView(name, src, trigger) {
+        if (matViewClose) matViewClose(true);
+        const ov = document.createElement('div'); ov.id = 'mat-view'; ov.className = 'mat-view';
+        ov.setAttribute('role', 'dialog'); ov.setAttribute('aria-modal', 'true'); ov.setAttribute('aria-label', name + ' — material preview');
+        const img = document.createElement('img'); img.className = 'mat-view-img'; img.src = src; img.alt = name;
+        const close = document.createElement('button'); close.type = 'button'; close.className = 'btn btn-secondary btn-sm'; close.dataset.act = 'mat-view-close'; close.textContent = 'Close';
+        ov.appendChild(close); ov.appendChild(img);
+        let closed = false;
+        matViewClose = function (quiet) {
+          if (closed) return; closed = true;
+          if (ov.parentNode) ov.parentNode.removeChild(ov);
+          if (matViewClose === self) matViewClose = null;
+          if (quiet) return;
+          let target = trigger;
+          if (!target || target.isConnected === false) {   // the grid was rebuilt while the view was open: the trigger is gone, focus the tile of that material now
+            target = null;
+            Array.prototype.forEach.call(libMaterialsBody.querySelectorAll('.lib-tile'), function (t) {
+              if (!target && t.dataset && t.dataset.name === name) target = t.querySelector('.lib-tile-poster img') || t.querySelector('[data-act="apply"]');
+            });
+          }
+          if (target && target.focus) { try { target.focus(); } catch (_) {} }
+        };
+        const self = matViewClose;
+        close.addEventListener('click', function () { self(); });
+        ov.addEventListener('click', function (ev) { if (ev.target === ov) self(); });
+        ov.addEventListener('keydown', function (ev) { if (ev.key === 'Tab') { if (ev.preventDefault) ev.preventDefault(); if (close.focus) close.focus(); } });
+        if (!matViewKeyBound) {
+          matViewKeyBound = true;
+          document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape' && matViewClose) { if (ev.preventDefault) ev.preventDefault(); matViewClose(); } });
+        }
+        document.body.appendChild(ov);
+        if (close.focus) close.focus();
+      }
+
+      // SSE status of the material preview queue: reload the list when one more render finished or a run ended (no polling)
+      function onMaterialPreviews(status) {
+        const prev = matPreviewStatus || {};
+        const reload = (status.done || 0) > (prev.done || 0) || (prev.running && !status.running) || ((status.unavailable || null) !== (prev.unavailable || null));
+        matPreviewStatus = status;
+        if (reload) loadMaterials();
+      }
+      // </v1102-matprev>
 
       // <lt2> one shared helper: a playing take must not be cut off by a rebuild (refresh or tab switch)
       function audioPlaying(root) { return !!root && Array.prototype.some.call(root.querySelectorAll('audio'), function (a) { return !a.paused && !a.ended; }); }
@@ -803,7 +882,7 @@
         if (page && !openMesh) {
           const preview = document.getElementById('lib-preview'); preview.hidden = false;
           libInlineItem = item; libInlinePending = null;
-          document.getElementById('lib-preview-name').textContent = (item.querySelector('.lib-tile-name') || item.querySelector('.lib-item-name')).textContent;
+          { const nameEl = item.querySelector('.lib-tile-name') || item.querySelector('.lib-item-name'); document.getElementById('lib-preview-name').textContent = nameEl.getAttribute('data-full-name') || nameEl.textContent; }
           const mv = document.getElementById('lib-preview-mv');
           mv.removeAttribute('src');
           if (kind === 'asset') mv.src = '/file?p=' + encodeURIComponent('staging/' + item.dataset.category + '/' + item.dataset.name);
@@ -920,7 +999,7 @@
           if (act === 'rename') {
             if (kind === 'asset') {
               libInlineRow({
-                anchor: item, trigger: actBtn, kind: 'name', label: 'Label for ' + item.dataset.name, value: item.querySelector('.lib-tile-name, .lib-item-name').textContent, action: 'Save', allowEmpty: true,
+                anchor: item, trigger: actBtn, kind: 'name', label: 'Label for ' + item.dataset.name, value: (function (n) { return n.getAttribute('data-full-name') || n.textContent; })(item.querySelector('.lib-tile-name, .lib-item-name')), action: 'Save', allowEmpty: true,
                 onDone: (v) => postAction('rename_asset', { category: item.dataset.category, name: item.dataset.name, label: v }, actBtn),
               });
             } else if (kind === 'brush') {

@@ -6,7 +6,7 @@ Phoenix is **alpha**: usable, but early.
 
 ## Now (this release)
 
-The core text → 3D prop pipeline, driven from one browser UI — now with storyboards and video, reference images, per-workflow settings and phone access (see *New in 1.10.0* and *New in 1.10.1* below):
+The core text → 3D prop pipeline, driven from one browser UI — now with storyboards and video, reference images, per-workflow settings and phone access (see *New in 1.10.0*, *New in 1.10.1* and *New in 1.10.2* below):
 
 - **Chat-driven generation** with per-stage gates (prompt · image · mesh) — plus a **vision gate**
   (`off` / `focused` / `full`) that renders the viewport after a scene-changing action and has a model
@@ -17,7 +17,7 @@ The core text → 3D prop pipeline, driven from one browser UI — now with stor
   ComfyUI JSON, Phoenix infers the node-map + dependencies, you review and save as *Custom*).
 - **Live per-workflow dependency status** — see what actually runs on your machine.
 - **Style palette** — editable per-category style presets.
-- **Asset library** — staged assets, brushes, materials.
+- **Asset library** — staged assets, brushes, materials (with rendered previews since 1.10.2).
 - **First-run onboarding wizard** — detects prerequisites, links to fixes, walks you to your first prop.
 - **Troubleshooter** — an LLM assistant that checks your local stack and helps get deps running.
 
@@ -138,10 +138,21 @@ New in **1.10.1** — a new shell and workspaces:
 - **Make video fixes** — a custom video workflow's frame rate reaches the clip, the local/fal pick is remembered per
   browser, a keyframe from reference images can be stopped (and times out), and an open storyboard picks up a new image or video workflow at once.
 
-## Near future
+New in **1.10.2** — marked output, material previews and a second mesh engine:
 
-- **Marking AI output** — machine-readable marking of generated output (C2PA metadata plus a watermark) for the EU AI Act
-  (Art. 50), planned for the next release.
+- **Content marking** — on Windows x64 and Linux x64 every generated image, video and audio file is signed with C2PA
+  content credentials (EU AI Act Art. 50); an optional engine (the new seventh Settings section, Content marking ▸
+  Install, or your own mark server) adds an invisible watermark:
+  TrustMark for images, VideoSeal for video, AudioSeal for audio. Check a file, and Mark again in the Library. The Perth
+  speech watermark and its switch are gone.
+- **Material previews** — Library ▸ Materials shows a Blender-rendered preview per material.
+- **Meshy image → 3D** *(optional, paid)* — a cloud alternative to Trellis for the Mesh step, with the price shown and
+  confirmed first.
+- **Fixes from the 1.10.1 test round** — Stop for image generation in Create, discard a fresh audio take, clearer messages
+  (too many references, missing character preview, Settings places instead of config keys), middle-shortened asset names,
+  a field for the speech server address.
+
+## Near future
 - **Game-ready assets** — the next big focus: generated assets that drop straight into a game engine. That means
   a baked normal map, real-world scale with the pivot on the ground, LODs and collision, and sharper textures.
 - **Foliage / scatter workflow** — the trick that makes generated trees work: mesh a *single* leaf
@@ -179,8 +190,22 @@ New in **1.10.1** — a new shell and workspaces:
 
 - **Edit tab: category overrides don't apply.** A per-category override set in a workflow's Advanced section is used for
   images and meshes, but an Edit (i2i) run always uses the workflow-level value. *(planned)*
-- **Paid jobs only from the laptop.** A paired phone cannot start Meshy remeshes or fal.ai clips; a switch to allow it is
-  planned.
+- **Paid jobs only from the laptop.** A paired phone cannot start Meshy remeshes, Meshy image → 3D or fal.ai clips; a
+  switch to allow it is planned.
+- **Content marking limits (1.10.2).** C2PA signing ships for Windows x64 and Linux x64 only; on macOS and ARM outputs are
+  not signed yet. The signer is a key made on your PC, so validators show it as "valid but untrusted". Re-encoding or
+  editing a file removes the content credentials (the watermark usually survives). The audio mark sits only on the audible
+  parts: pauses and silence carry none (so a file that is silence only carries no audio mark; the Library then shows "too quiet to watermark — signed"), which keeps it from being
+  heard as hiss. The +2 dB noise-floor figure is the target for normal levels; very quiet material (e.g. speech around −30 dB over a noise bed)
+  can rise a few dB (inaudible). Very sparse audio (mostly silence) may not carry the audio watermark; Check a file tells the truth. A video whose audio track is too quiet keeps its video watermark and shows "audio not marked"; a silent
+  track counts as marked. A tempo change of about 5 % (1.05x) or more and loud
+  noise weaken the audio mark; very short (under about 2 s) or static video may not carry the video mark. While content
+  marking installs, outputs are signed only. In a marked video the audio track is fitted to the picture: a track shorter than the picture is padded with silence,
+  a longer one is cut to the picture length. Marking video on CPU is slow (about 0.4 s per 1080p frame; one video mark holds the other marks until it is done) — a GPU is recommended for video; more than about 5 minutes of video can hit the 60-minute limit.
+  Images and video have no read-back yet: rare synthetic content (black, tiny or noise images) can be recorded as watermarked although detection fails — Check a file tells the truth.
+  Watermarking drops embedded metadata (PNG text chunks incl. ComfyUI prompt/workflow, dpi; WAV LIST tags).
+- **Meshy image → 3D cannot be stopped once started.** Meshy charges a task that has begun; Phoenix keeps waiting and saves
+  the result. A Phoenix restart during a run loses the job — the result stays on your Meshy dashboard for 3 days.
 - **Second ComfyUI only in the config file.** `endpoints.comfyui_bild` (a second ComfyUI for separate environments) has
   no field in Settings yet. *(planned)*
 - **Background isn't always clean.** Some `flat`-style props still render on a surface/"carpet"

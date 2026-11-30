@@ -1,29 +1,29 @@
       // ── Audio workspace (R5b) + Settings > Voice engines (VO1b) ─────────────────────────────────────────────────
       // Two things live here: the Audio workspace (Speak a line, Cast a new voice and Sound effects as modes of ONE panel; the r5b-audio block)
-      // and Settings > Voice engines (engines, install folder, watermark, the one-time cloning consent; the vo1b-ui block, unchanged).
+      // and Settings > Voice engines (engines, install folder, the one-time cloning consent; the vo1b-ui block, unchanged).
 
       // <vo1b-ui>
       // ── Settings -> Voice engines + the one-time cloning consent (VO1b) ─────────────────────────────────────
       // makeVoiceSettings(deps) draws the "Voice engines on this PC" pane from the /config `voice` view and saves each change
       // at once (POST /config {voice:{…}}). It also owns the consent dialog the Voice tab asks before the first Chatterbox take /
       // before opening the reference folder: the answer is stored server-side (voice.consentAck), so it survives browsers.
-      // deps: { document, fetch, flash?, refreshEngines? } - no native dialog: the consent and the watermark question are inline rows.
+      // deps: { document, fetch, flash?, refreshEngines? } - no native dialog: the consent question is an inline row.
       function makeVoiceSettings(deps) {
         const d = deps.document, $ = function (id) { return d.getElementById(id); };
         const CONSENT_TEXT = "Only use your own voice, or a voice you have the person's consent for. Generated speech is marked as AI by default.";
-        const WM_OFF_TEXT = 'Recommended. Turn off only for your own private use.';
         const LOCKED_TEXT = 'Locked: voice runs on a separate voice server (voice.dispatcher in phoenix-config.json). Remove that line to run the voice engines on this PC.';
-        let view = null, consent = null;
+        let view = null, consent = null, lastApi = null;   // lastApi: the last api value shown or sent - the "unchanged" test compares against it, not the rendered view
         function showErr(msg) { const e = $('vs-err'); if (!e) return; e.textContent = msg || ''; e.hidden = !msg; }
         function diskLine(v) {
           const free = (typeof v.freeGb === 'number') ? (v.freeGb + ' GB') : 'unknown';
           return 'Chatterbox needs about ' + (v.needGb || 9) + ' GB here (5.4 GB Python + CUDA libraries, 3.2 GB voice model). Free on this drive: ' + free +
             '. ComfyUI models need far more — put both on a drive with room.';
         }
-        function render(v) {
+        function render(v, skipApi, ownAnswer) {
           if (!v) return;
-          view = v; consent = v.consentAck === true;
-          const sw = $('vs-local'), lab = $('vs-local-label'), root = $('vs-root'), port = $('vs-port'), wm = $('vs-watermark'), dk = $('vs-disk');
+          if (!ownAnswer && apiBusy()) skipApi = true;   // GPT r4 #1: an api save in flight / pending owns the api field + lastApi, for outside callers too
+          view = v; if (!skipApi) lastApi = v.api || ''; consent = v.consentAck === true;
+          const sw = $('vs-local'), lab = $('vs-local-label'), root = $('vs-root'), port = $('vs-port'), dk = $('vs-disk');
           if (sw) { sw.checked = v.dispatcherLocal === true || v.rig === true; sw.disabled = v.rig === true; }
           if (port) port.disabled = !(v.dispatcherLocal === true);   // R3-M2: the port only exists while the engines run on this PC
           if (lab) lab.textContent = v.rig === true ? 'Separate voice server (set in phoenix-config.json)' : 'Run voice engines on this PC';
@@ -31,11 +31,36 @@
             if (lk) { lk.textContent = v.rig === true ? LOCKED_TEXT : ''; lk.hidden = v.rig !== true; }
             if (sh) sh.hidden = v.rig === true; }
           if (root) root.value = v.installRoot || '';
+          { const api = $('vs-api');   // F5: the speech server (CrispASR); locked while a separate voice server owns it, never overwritten while it is being typed in
+            if (api) {
+              if (!skipApi && (!d.activeElement || d.activeElement !== api)) api.value = v.api || '';
+              api.disabled = v.rig === true;
+              api.title = v.rig === true ? 'Locked: the speech server is set by the separate voice server (voice.dispatcher in phoenix-config.json).' : '';
+            } }
           if (port) port.value = v.port || 8091;
-          if (wm) wm.checked = v.watermark !== false;
           if (dk) dk.textContent = diskLine(v);
         }
-        async function post(body) {
+        // F5 (user Q1, fix round 3): api saves run ONE AT A TIME; a save asked meanwhile only replaces a single pending value (latest wins). Other voice settings are never queued.
+        let apiRun = false, apiWant = null, apiPending = null;
+        function apiBusy() { return apiRun || apiPending !== null; }
+        function apiNorm(x) { return String(x == null ? '' : x).trim().replace(/\/+$/, ''); }   // MINOR 4: "http://x:1/" and "http://x:1" are the same address
+        async function runApi(first) {
+          apiRun = true; apiWant = first; let ok = false, val = first;
+          try {
+            for (;;) {
+              ok = await post1({ api: val }, true);
+              const nxt = apiPending; apiPending = null;
+              if (nxt === null || apiNorm(nxt) === apiNorm(lastApi)) break;   // nothing newer, or already what is stored
+              val = nxt; apiWant = nxt;
+            }
+          } finally { apiRun = false; apiWant = null; apiPending = null; }
+          return ok;
+        }
+        function post(body) {
+          if (body && 'api' in body) { if (apiRun) { apiPending = body.api; return Promise.resolve(true); } return runApi(body.api); }
+          return post1(body, false);
+        }
+        async function post1(body, isApi) {
           try {
             const r = await deps.fetch('/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ voice: body }) });
             let j = {}; try { j = await r.json(); } catch (_) {}
@@ -43,13 +68,16 @@
             showErr('');
             if (deps.flash && body && !('consentAck' in body)) deps.flash();   // R2: the Settings header's "Saved ✓"
             // <lc2c-engine-refresh> the engine switch / folder / port changed what the engines can do: the Workflows list and the Voice/SFX panels re-read it now (same as a tab switch), once per saved change
-            if (body && ('dispatcherLocal' in body || 'installRoot' in body || 'port' in body)) { try { if (deps.refreshEngines) deps.refreshEngines(); } catch (_) {} }
+            if (body && ('dispatcherLocal' in body || 'installRoot' in body || 'port' in body || 'api' in body)) { try { if (deps.refreshEngines) deps.refreshEngines(); } catch (_) {} }
             if (j && j.voice) {
-              render(j.voice);
+              if (isApi) lastApi = String(j.voice.api == null ? '' : j.voice.api).trim();   // confirmed stored
+              render(j.voice, apiPending !== null || (!isApi && apiRun), isApi);   // an api save still pending / in flight owns the api field
+              if (isApi) { const af = $('vs-api'), sv = String(j.voice.api == null ? '' : j.voice.api); if (af && af.value !== sv && apiNorm(af.value) === apiNorm(sv)) af.value = sv; }   // MINOR 4: show the stored (slash-less) value, even while focused - only when the field still means it
               retryIfUnknown(j.voice);
               const w = $('vs-root-warn');
               if (w) { const rc = j.voice.rootChanged; w.textContent = rc ? rc.warning : ''; w.hidden = !rc; }
             }
+            if (isApi && !(j && j.voice)) lastApi = String(body.api == null ? '' : body.api).trim();
             return true;
           } catch (_) { showErr('Could not reach Phoenix — not saved.'); return false; }
         }
@@ -63,7 +91,8 @@
           try {
             const r = await deps.fetch('/config'); if (r && r.ok === false) return; const c = await r.json();
             if (c && c.voice) {
-              render(c.voice);
+              render(c.voice, apiBusy());   // an api save is in flight / pending: this read must not overwrite the api field
+
               if (!isRetry) retryIfUnknown(c.voice);
             }
           } catch (_) {}
@@ -98,24 +127,19 @@
           return p;
         }
         function wire() {
-          const sw = $('vs-local'), root = $('vs-root'), port = $('vs-port'), wm = $('vs-watermark');
+          const sw = $('vs-local'), root = $('vs-root'), port = $('vs-port'), api = $('vs-api');
           if (sw) sw.addEventListener('change', function () { post({ dispatcherLocal: !!sw.checked }); });
+          if (api) {   // F5: same rule as the install folder / the marking URL: saves on Enter / leaving the field, only when it differs from the stored one
+            const saveApi = function () { const want = apiPending !== null ? apiPending : apiRun ? apiWant : lastApi; if (view && apiNorm(api.value) === apiNorm(want == null ? (view.api || '') : want)) return; post({ api: api.value }); };
+            api.addEventListener('change', saveApi);
+            api.addEventListener('keydown', function (e) { if (e.key === 'Enter') { if (e.preventDefault) e.preventDefault(); saveApi(); } });
+          }
           if (root) {   // R2: the install folder saves on Enter / leaving the field (there is no Change button), only when it differs from the stored one
             const saveRoot = function () { if (view && root.value === (view.installRoot || '')) return; post({ installRoot: root.value }); };
             root.addEventListener('change', saveRoot);
             root.addEventListener('keydown', function (e) { if (e.key === 'Enter') { if (e.preventDefault) e.preventDefault(); saveRoot(); } });
           }
           if (port) port.addEventListener('change', function () { post({ port: Number(port.value) }); });
-          let wmRow = null;
-          if (wm) wm.addEventListener('change', function () {
-            dropRow(wmRow); wmRow = null;
-            if (wm.checked) { post({ watermark: true }); return; }
-            const host = wm.parentNode, ir = inlineRow('watermark', 'Turn the watermark off', WM_OFF_TEXT, 'Turn the watermark off', 'btn btn-danger btn-sm', 'Keep it on', 'btn btn-secondary btn-sm');
-            if (host && host.parentNode) host.parentNode.insertBefore(ir.row, host.nextSibling || null);
-            wmRow = ir.row;
-            ir.cancel.addEventListener('click', function () { dropRow(ir.row); wmRow = null; wm.checked = true; });
-            ir.ok.addEventListener('click', function () { dropRow(ir.row); wmRow = null; post({ watermark: false }); });
-          });
         }
         return { render: render, load: loadVoiceView, post: post, wire: wire, ensureConsent: ensureConsent, setConsent: function (b) { consent = b === true; }, CONSENT_TEXT: CONSENT_TEXT };
       }
@@ -270,7 +294,7 @@
         const speakBtn = btn('Speak', 'btn-primary', false, 'au-speak');
         const hintEl = line('au-speak-hint', 'au-hint');
         const wmEl = el('span', 'au-wm'); wmEl.id = 'au-wm'; const wmDot = el('span', 'au-wm-dot'); const wmTxt = el('span', null, ''); wmEl.appendChild(wmDot); wmEl.appendChild(wmTxt);
-        const wmLink = btn('Voice engines settings', 'btn-ghost', true, 'au-wm-link');
+        const wmLink = btn('Content marking settings', 'btn-ghost', true, 'au-wm-link');
         const dispBox = line('au-disp', 'au-disp'); dispBox.hidden = true;
         const dispTxt = el('span', null, ''); dispTxt.id = 'au-disp-text';
         const dispRestart = btn('Restart', 'btn-secondary', true, 'au-disp-restart');
@@ -356,9 +380,9 @@
         }
         selVoice.addEventListener('change', function () { userPicked = true; updateSeed(); });
         reuseBtn.addEventListener('click', function () { if (lastSeed != null) seedEl.value = String(lastSeed); });
-        wmLink.addEventListener('click', function () { try { deps.openSettings('voice'); } catch (_) {} });
+        wmLink.addEventListener('click', function () { try { deps.openSettings('marking'); } catch (_) {} });
 
-        function renderWm(on) { wmEl.setAttribute('data-on', on ? 'true' : 'false'); wmTxt.textContent = on ? 'AI watermark on' : 'AI watermark off'; }
+        function renderWm(on) { wmEl.setAttribute('data-on', on ? 'true' : 'false'); wmTxt.textContent = on ? 'AI watermark on (AudioSeal)' : 'AI watermark off \u2014 install content marking'; }
         renderWm(true);
 
         // the local dispatcher line (only in local mode)
@@ -655,7 +679,12 @@
             const ub = btn('Send to bench', 'btn-secondary', true); ub.setAttribute('data-act', 'use'); ub.setAttribute('aria-label', 'Send ' + e.who + ' to the bench');
             ub.addEventListener('click', function () { adopt(m, e); });
             row.appendChild(ub);
+            const xb = btn('Discard', 'btn-danger', true); xb.setAttribute('data-act', 'discard'); xb.setAttribute('aria-label', 'Discard ' + e.who);
+            xb.addEventListener('click', function () { discardTake(m, e); });
+            row.appendChild(xb);
+            row.appendChild(el('span', 'au-take-note', 'Unsaved throw — send it to the bench to keep it, or Discard it.'));
           }
+          if (e.src === 'bench') row.appendChild(el('span', 'au-take-note', 'Bench preview — save it on the bench to keep it.'));
           if ((e.src === 'vo' || e.src === 'sfx') && (m === 'cast' || m === 'sfx')) {   // M1.3: a saved clip of the Library goes to the bench too
             const bb = btn('Send to bench', 'btn-secondary', true); bb.setAttribute('data-act', 'bench'); bb.setAttribute('aria-label', 'Send ' + e.who + ' to the bench');
             bb.addEventListener('click', function () { adoptLibrary(m, e); });
@@ -960,7 +989,7 @@
           const h = j && j.health;
           if (h && h.ok) return CONN + (h.backend || '?') + ' · ' + ((m === 'speak' ? j.voices : j.packs) || []).length + ' packs' + cardText(h);
           if (m === 'speak' && localOk(j)) return 'local voice engines';
-          return 'No speech server configured (voice.api).';
+          return 'No speech server set — Settings → Voice engines → Speech server (CrispASR).';
         }
         const stateUrl = function (m) { return m === 'speak' ? '/voice-state' : '/sfx-state'; };
         async function refresh(m) {
@@ -1023,7 +1052,7 @@
                   seconds: j.seconds != null ? j.seconds : null, chainLine: j.error ? 'dry' : chainLineOf(rc, cats.speak), at: nowDate().toISOString() }]);
                 if (j.seed != null) { lastSeed = j.seed; reuseBtn.hidden = false; setStatus('speak', 'seed ' + j.seed); }
                 else { reuseBtn.hidden = true; setStatus('speak', j.seedIgnored ? 'seed ignored — voice packs are fixed' : 'Take added to the desk.'); }
-                if (j.watermark === 'failed') setStatus('speak', 'Watermark could not be applied (' + (j.watermarkReason || 'unknown reason') + ')');
+                if (j.marked && typeof j.marked === 'object' && !(j.marked.c2pa === true && j.marked.wm === 'audioseal')) setStatus('speak', 'Take kept but not marked \u2014 use Mark again in the Library (Sound tab) once content marking is ready.');
                 if (j.error) setStatus('speak', j.error);
               } else setStatus('speak', (j && j.error) || 'Speaking failed.');
             } catch (_) { setStatus('speak', 'Speaking failed.'); }
@@ -1076,6 +1105,21 @@
         });
 
         // ═════ bench actions ═════
+        // F2 (v1.10.2): throw away ONE fresh take — one click, no confirm (a take is transient: no trash, no Undo)
+        async function discardTake(m, e) {
+          const ui = dui[m];
+          try {
+            const r = await deps.fetch('/sfx-discard', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ take: e.take }) });
+            let j = null; try { j = await r.json(); } catch (_) { j = null; }
+            const ok = r && r.ok && j && j.ok === true, ghost = !ok && r && r.status === 404 && j && j.code === 'TAKE_MISSING';   // only a really absent file (its download failed) is a ghost row
+            if (ok || ghost) {
+              MODES.forEach(function (o) { deskData[o] = deskData[o].filter(function (x) { return x.url !== e.url; }); dui[o].selected.delete(e.url); });
+              writeDesk();
+              ui.result = { text: ghost ? 'Removed ' + e.who + ' from the desk (its file was never downloaded).' : 'Discarded ' + e.who + '.', undo: false };
+            } else ui.result = { text: (j && j.error) || ('Could not discard it (' + (r && r.status) + ').'), undo: false };
+          } catch (_) { ui.result = { text: 'Could not reach Phoenix.', undo: false }; }
+          MODES.forEach(renderDesk);
+        }
         async function adopt(m, e) {
           try {
             const j = await postJson('/sfx-adopt', { take: e.take, kind: e.kind, text: e.text, meta: { name: e.who } });

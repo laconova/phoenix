@@ -40,11 +40,12 @@ function start(meta, work) {
     id,
     kind:      meta.kind  || 'gen',
     label:     meta.label || 'job',
+    tool:      (typeof meta.tool === 'string' && meta.tool) ? meta.tool : null,
     startedAt: Date.now(),
     ac,
   };
 
-  dbg.event('job', { phase: 'start', id, label: current.label });
+  dbg.event('job', { phase: 'start', id, label: current.label, jobKind: current.kind, tool: current.tool });
 
   // Run detached — intentionally NOT awaited.
   const label0 = current.label;
@@ -81,6 +82,6 @@ function cancel(id) {
 }
 
 function isRunning() { return current !== null; }
-function info()      { return current ? { id: current.id, kind: current.kind, label: current.label, startedAt: current.startedAt } : null; }
+function info()      { return current ? { id: current.id, kind: current.kind, label: current.label, tool: current.tool, startedAt: current.startedAt } : null; }
 
 module.exports = { start, cancel, isRunning, info };

@@ -12,13 +12,16 @@
 
         if (obj.kind === 'event') {
           if (obj.rec && obj.rec.cat === 'gate') { setGateWaiting(obj.rec.awaiting); switchTab(obj.rec.awaiting); }
+          if (obj.rec && obj.rec.cat === 'job') { noteActivity(); createPipe.set({ imageJob: imageJobAfter(createPipe.get(), obj.rec) }); }
           appendLogLine(obj.rec);
           return;
         }
 
         if (obj.kind === 'level-poster') { levelsTab.onPoster(obj); return; }
         if (obj.kind === 'brush-previews') { onBrushPreviews(obj); return; }
+        if (obj.kind === 'material-previews') { onMaterialPreviews(obj); return; }
         if (obj.kind === 'character-previews') { if (window.__onCharacterPreviews) window.__onCharacterPreviews(obj); return; }
+        if (obj.kind === 'meshy-i2-3d') { if (window.__meshyI2d) window.__meshyI2d.onEvent(obj); return; }   // v1.10.2 C: Meshy image → 3D progress / end
         if (obj.kind === 'artifact') {
           if (obj.slot === 'mesh' && window.__libInlinePreview && window.__libInlinePreview.take(obj)) return;
           // i2i result tiles are additive and belong to the Edit sub-tab's gallery — they must NOT
@@ -35,7 +38,9 @@
           if (obj.action === 'import_asset' && !/^(ERROR|[A-Z_]+_ERROR|BLENDER_UNREACHABLE|REJECTED|BUSY)/.test(String(obj.text || ''))) createPipe.set({ have: { scene: true } });
           if (obj.action === 'remesh_asset') clearRemeshProgress();   // D7: the in-place progress line goes away with the result
           const remeshFailed = obj.action === 'remesh_asset' && /^(ERROR|REJECTED|BUSY)/.test(String(obj.text || ''));
+          const meshyFailed = obj.engine === 'meshy' && /^(ERROR|REJECTED|BUSY)/.test(String(obj.text || ''));   // v1.10.2 C: a refused / failed Meshy run is an error line too
           if (remeshFailed) appendBubble('error', hideRefusalToken(obj.text));
+          else if (meshyFailed) appendBubble('error', hideRefusalToken(obj.text));
           else appendBubble('phoenix', hideRefusalToken(obj.text));
           if (obj.context) { try { a2Meter.update(obj.context); } catch (_) {} }   // A2: context meter
           if (obj.stopped) appendBubble('busy-note', '⏸ Auto stopped: ' + (obj.stopped.reason || 'the render check did not confirm the last step'));
@@ -111,6 +116,7 @@
         if (obj.kind === 'remote') { if (window.__remoteUi) window.__remoteUi.refresh(); return; }   // <r1-remote>
 
         if (obj.kind === 'acquire-progress') {
+          try { if (obj.id === 'mark-engine' && window.__markingUi) window.__markingUi.onAcquire(obj); } catch (_) {}   // M2b: the Content marking row follows its own install
           const ui = window.__acqRows && window.__acqRows[obj.id];
           if (!ui) return;
           // Terminal events carry NO step (route-level complete/failed/cancelled) — tear the row down

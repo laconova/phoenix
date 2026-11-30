@@ -127,9 +127,9 @@ async function comfyGoneMessage(config, base, signal) {
   if (signal && signal.aborted) throw stopped();
   const e = (config && config.endpoints) || {};
   const rig = e.rigSsh || null, sup = e.comfySupervisor || null;
-  if (!rig || !sup) return `ComfyUI is not answering at ${base}. Start it (or fix endpoints.comfyui). If it runs on another machine that may stop it to free VRAM, set endpoints.rigSsh + endpoints.comfySupervisor so Phoenix restarts it by itself.`;
+  if (!rig || !sup) return `ComfyUI is not answering at ${base}. Start it, or set its address in Settings → Connections → ComfyUI. If it runs on another machine that may stop it to free VRAM, set endpoints.rigSsh + endpoints.comfySupervisor in phoenix-config.json so Phoenix restarts it by itself.`;
   const inst = /:8000(\D|$)/.test(base) ? 'trellis' : (/:8188(\D|$)/.test(base) ? 'bild' : null);
-  if (!inst) return `ComfyUI is not answering at ${base} and Phoenix cannot restart it: endpoints.rigSsh (${rig}) is set, but this port maps to no supervisor instance (8000 = trellis, 8188 = bild). Start ComfyUI yourself or fix endpoints.comfyui.`;
+  if (!inst) return `ComfyUI is not answering at ${base} and Phoenix cannot restart it: endpoints.rigSsh (${rig}) is set, but this port maps to no supervisor instance (8000 = trellis, 8188 = bild). Start ComfyUI yourself or check its address in Settings → Connections → ComfyUI.`;
   let fail = null;
   // <lc2a-r3> B1: ASYNC ssh - this runs inside the server process; spawnSync froze SSE/chat/Library for up to the 120 s timeout
   try {
@@ -361,10 +361,14 @@ async function runI2I(config, opts = {}) {
   fs.mkdirSync(destDir, { recursive: true });
   const outPath = path.join(destDir, `${uniquePrefix}.png`);
   fs.writeFileSync(outPath, imgData);
-  try { records.appendRecord({ kind: 'i2i', path: outPath, workflow: entry.id, prompt: prompt != null ? String(prompt) : null, seed: usedSeed, parent: inputImagePath, category: null }); } catch (_) {}
+  // Art. 50(2): mark the FINAL bytes before the record; a failing/rejecting mark never loses the file
+  const marking = require('./marking');
+  let marked; try { marked = marking.flagOf(await marking.markOutput(outPath, 'image')); } catch (_) { marked = marking.flagOf(null); }
+  try { records.appendRecord({ kind: 'i2i', path: outPath, workflow: entry.id, prompt: prompt != null ? String(prompt) : null, seed: usedSeed, parent: inputImagePath, category: null, marked }); } catch (_) {}
 
   return {
     outPath,
+    marked,
     filename: path.basename(outPath),
     workflowId: entry.id,
     instance: entry.instance || 'trellis',
@@ -498,9 +502,12 @@ async function runReference(config, opts = {}) {
   fs.mkdirSync(destDir, { recursive: true });
   const outPath = path.join(destDir, `${uniquePrefix}.png`);
   fs.writeFileSync(outPath, imgData, { flag: 'wx' });   // never overwrite an earlier result
-  try { records.appendRecord({ kind: 'image', mode: 'reference', path: outPath, workflow: entry.id, prompt, seed: usedSeed, parent: list[0], refs: list, category: category || null }); } catch (_) {}
+  const marking = require('./marking');
+  let marked; try { marked = marking.flagOf(await marking.markOutput(outPath, 'image')); } catch (_) { marked = marking.flagOf(null); }
+  try { records.appendRecord({ kind: 'image', mode: 'reference', path: outPath, workflow: entry.id, prompt, seed: usedSeed, parent: list[0], refs: list, category: category || null, marked }); } catch (_) {}
 
   return {
+    marked,
     outPath, filename: path.basename(outPath), workflowId: entry.id, seed: usedSeed,
     seconds: Math.round((Date.now() - t0) / 1000), refs: list.length,
     width: flux ? w : null, height: flux ? h : null, denoise: flux ? null : usedDenoise,

@@ -99,23 +99,6 @@ def _make_emission(name, color, strength=1.0):
 # All spawned brushes that reference a palette name share a single material data block.
 
 _PHOENIX_PALETTE = {
-    # Wood
-    "M_Wood_Pine":   lambda n: _make_pbr(n, (0.52, 0.35, 0.18), metallic=0.0, rough=0.80),
-    "M_Wood_Oak":    lambda n: _make_pbr(n, (0.45, 0.28, 0.12), metallic=0.0, rough=0.75),
-    "M_Wood_Dark":   lambda n: _make_pbr(n, (0.18, 0.10, 0.05), metallic=0.0, rough=0.85),
-    "M_Wood_Worn":   lambda n: _make_pbr(n, (0.38, 0.25, 0.13), metallic=0.0, rough=0.90),
-    # Stone / concrete
-    "M_Concrete":    lambda n: _make_pbr(n, (0.45, 0.45, 0.43), metallic=0.0, rough=0.90),
-    "M_Stone_Grey":  lambda n: _make_pbr(n, (0.40, 0.40, 0.38), metallic=0.0, rough=0.85),
-    "M_Brick_Red":   lambda n: _make_pbr(n, (0.55, 0.22, 0.10), metallic=0.0, rough=0.90),
-    # Metal
-    "M_Metal_Iron":  lambda n: _make_pbr(n, (0.30, 0.30, 0.32), metallic=1.0, rough=0.55),
-    "M_Metal_Rust":  lambda n: _make_pbr(n, (0.45, 0.22, 0.10), metallic=0.6, rough=0.85),
-    "M_Metal_Copper":lambda n: _make_pbr(n, (0.72, 0.45, 0.20), metallic=1.0, rough=0.30),
-    # Generic fallbacks
-    "M_White":       lambda n: _make_pbr(n, (0.90, 0.90, 0.90), metallic=0.0, rough=0.60),
-    "M_Black":       lambda n: _make_pbr(n, (0.02, 0.02, 0.02), metallic=0.0, rough=0.60),
-    "M_DefaultGrey": lambda n: _make_pbr(n, (0.50, 0.50, 0.50), metallic=0.0, rough=0.70),
 }
 
 

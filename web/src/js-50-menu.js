@@ -35,6 +35,7 @@
           REMESH_ON = rmc.enabled === true;
           REMESH_DEFAULTS = { topology: rmc.topology === 'triangle' ? 'triangle' : 'quad', targetPolycount: rmc.targetPolycount !== undefined ? rmc.targetPolycount : 20000 };
           if (c.voice && window.__voSettings) window.__voSettings.render(c.voice);   // VO1b: Settings -> Voice engines
+          if (c.marking && window.__markingUi) window.__markingUi.render(c.marking);   // M2b: Settings -> Content marking
           if (typeof loadAssets === 'function') loadAssets();   // the Library's Remesh entry follows the opt-in
           if (typeof c.mcpScript === 'string' && c.mcpScript) {   // MCP group: the setup lines carry the real absolute path
             document.getElementById('mcp-line-claude').textContent = 'claude mcp add --scope user phoenix -- node "' + c.mcpScript + '"';

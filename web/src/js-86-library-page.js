@@ -69,6 +69,22 @@
       }
       // </libpage-pure>
 
+      // <v1102-charwhy>
+      // F7: the one plain line that says WHY a character has no preview picture ('' = nothing known: today's "No preview yet" stays)
+      function charPreviewReason(previews, name) {
+        if (!previews || typeof previews !== 'object') return '';
+        const un = typeof previews.unavailable === 'string' ? previews.unavailable : '';
+        if (/Blender path not set/.test(un)) return 'No preview: the Blender path is not set — Settings → Connections → Blender.';
+        if (/Blender executable not found/.test(un)) return 'No preview: Blender was not found at the set path — Settings → Connections → Blender.';
+        if (un) return 'No preview: ' + un;
+        const f = previews.failed;
+        if (f && typeof f === 'object' && Object.prototype.hasOwnProperty.call(f, name) && typeof f[name] === 'string' && f[name]) {
+          return 'No preview: the preview build failed — ' + f[name].replace(/^\s*(?:(?:ERROR \(exit \d+\)|ERROR|BLENDER ERROR|BLENDER_UNREACHABLE):\s*)+/, '');
+        }
+        return '';
+      }
+      // </v1102-charwhy>
+
       // <libpage-ui>
       // deps = { document, fetch, storage, groups, panels, selectTab, activeTab, postAction, openCharacter, onSection, inlineRow, dockState, restoreDock, onHide? }
       function makeLibraryPage(deps) {
@@ -350,6 +366,10 @@
             const dataset = { posterKey: 'character:' + name, charName: name }; if (stamp) dataset.posterStamp = stamp;
             const tile = libTile({ kind: 'character', name: name, dataset: dataset, poster: stamp ? '/poster?key=' + encodeURIComponent('character:' + name) + '&stamp=' + encodeURIComponent(stamp) : (typeof c.thumb === 'string' && c.thumb ? c.thumb : null), placeholder: c.previewError ? 'No preview' : 'No preview yet', meta: when ? when[0] : '', actions: [open, spawn], onPosterError: typeof renderTilePoster === 'function' ? renderTilePoster : undefined });
             if (c.previewError) libTileProblem(tile, 'No picture — the preview export failed: ' + readableReply(c.previewError), { label: 'Try again', run: function () { return postJson('/characters/previews', { retry: name }).then(function () { return loadCharacters(root); }); } }, 'poster');
+            if (!stamp && !(typeof c.thumb === 'string' && c.thumb) && !c.previewError) {   // F7: no picture and the server knows why
+              const why = charPreviewReason(r.json.previews, name);
+              if (why) { const w = mk('div', 'lib-inline-text', why); w.setAttribute('role', 'status'); w.setAttribute('data-hint', 'char-why'); tile.appendChild(w); }
+            }
             grid.appendChild(tile);
           });
           root.appendChild(grid);

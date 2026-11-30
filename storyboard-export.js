@@ -258,8 +258,12 @@ async function exportBoard(board, tl, opts) {
     let size = 0; try { size = fs.statSync(tmp).size; } catch (_) { size = 0; }
     if (!size) return { ok: false, error: 'ffmpeg wrote no file', warnings };
 
-    // success only: the final name is a hard link of the finished temp file (never overwrites; a taken name gets -2, -3 ...)
+    // Art. 50(2): mark the finished animatic (watermark + C2PA; the audio track is covered by the video path) before it gets its final name
     const base = board.id + '-animatic-' + stampOf(now);
+    const marking = require('./marking');
+    let marked, rawMark = null; try { rawMark = await marking.markOutput(tmp, 'video', { title: base + '.mp4' }); marked = marking.flagOf(rawMark); } catch (_) { marked = marking.flagOf(null); }
+    if (rawMark && Array.isArray(rawMark.errors) && rawMark.errors.some((e) => e && e.code === 'MARK_AUDIO_WEAK')) warn("The animatic's audio track could not be watermarked (too quiet) — the video watermark is in place.");   // r3: a silent track carries no such error
+    // success only: the final name is a hard link of the finished temp file (never overwrites; a taken name gets -2, -3 ...)
     for (let k = 1; k <= 50; k++) {
       const name = base + (k === 1 ? '' : '-' + k) + '.mp4', dst = path.join(ANIMATIC_DIR, name);
       try { fs.linkSync(tmp, dst); }
@@ -273,7 +277,7 @@ async function exportBoard(board, tl, opts) {
             return { ok: false, error: 'could not save the video', warnings }; }
         } else return { ok: false, error: 'could not save the video', warnings };
       }
-      return { ok: true, file: dst, name, duration_s: total, warnings };
+      return { ok: true, file: dst, name, duration_s: total, warnings, marked };
     }
     return { ok: false, error: 'could not find a free file name', warnings };
   } catch (e) {

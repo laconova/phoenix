@@ -7,6 +7,7 @@
     #rail {
       width: 76px; flex: none; display: flex; flex-direction: column; align-items: center; gap: var(--g-4);
       padding: var(--g-12) 0; background: var(--surface); border-right: 1px solid var(--line);
+      overflow-y: auto; overflow-x: hidden;   /* L5: a low viewport (phone in landscape) scrolls the rail instead of cutting Settings / Help off; no change while it fits */
     }
     #rail #logo-badge { width: 40px; height: 40px; margin-bottom: var(--g-14); }
     #rail .rail-spacer { flex: 1; }
@@ -93,6 +94,10 @@
     #status-items > .btn[data-state="ok"] .st-dot { background: var(--ok-fill); }
     #status-items > .btn[data-state="warn"] .st-dot { background: var(--warn-fill); }
     #status-items > .btn[data-state="bad"] .st-dot { background: var(--bad-fill); }
+    @media (max-height: 500px) {
+      #status-items { overflow-x: auto; }
+      #status-items > .btn { flex: none; max-width: none; }
+    }
     .st-meter { width: 90px; height: 6px; flex: none; display: inline-flex; border-radius: var(--r-6); background: var(--line); overflow: hidden; }
     .st-meter > i { display: block; height: 100%; background: var(--accent); }
     #status-tip { bottom: 40px; left: var(--g-16); position: absolute; max-width: 420px; padding: var(--g-8) var(--g-12); font-size: var(--fs-12); white-space: normal; }
@@ -243,6 +248,7 @@
     .pipe-label { font-size: var(--fs-11); text-transform: uppercase; }
     .pipe-line { font-size: var(--fs-12); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     #create-pipeline > button[data-stage] { flex: 1; min-width: 60px; }
+    #create-pipeline > [data-pipe-stop] { flex: none; align-self: center; }
     .pipe-gate-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
     .pipe-gate { flex: 0.4; min-width: 58px; padding: var(--g-4); container-type: inline-size; display: flex; flex-direction: row; align-items: center; border-style: dashed; color: var(--muted); }
     @container (max-width: 130px) { .pipe-label-rest { display: none; } }

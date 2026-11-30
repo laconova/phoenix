@@ -10,6 +10,7 @@
         { id: 'brains', label: 'Brains', desc: 'Which AI does which job. Every change saves at once.' },
         { id: 'connections', label: 'Connections', desc: 'ComfyUI, Blender, Unreal, MCP and your phone. Every change saves at once.' },
         { id: 'voice', label: 'Voice engines', desc: 'Run the voice engines on this PC. Every change saves at once.' },
+        { id: 'marking', label: 'Content marking', desc: 'Marks every output as AI-made (EU AI Act Art. 50). Installs only when you press Install.' },
         { id: 'keys', label: 'Cloud & keys', desc: 'API keys and paid cloud features. A typed key saves on Enter or when you leave the field.' },
         { id: 'storage', label: 'Storage & checkpoints', desc: 'Scene copies Phoenix keeps so you can rewind. Every change saves at once.' },
       ];
@@ -25,7 +26,8 @@
         ['endpoints.local', 'connections'], ['endpoints.comfyui', 'connections'], ['apps.blender', 'connections'], ['apps.comfyOutput', 'connections'],
         ['unreal.visionWidth', 'connections'], ['unreal.visionHeight', 'connections'],
         ['mcp.allowBlenderRun', 'connections'], ['mcp.allowUnrealRun', 'connections'], ['mcp.allowDelete', 'connections'], ['remote.enabled', 'connections'],
-        ['voice.dispatcherLocal', 'voice'], ['voice.installRoot', 'voice'], ['voice.port', 'voice'], ['voice.watermark', 'voice'],
+        ['voice.dispatcherLocal', 'voice'], ['voice.installRoot', 'voice'], ['voice.port', 'voice'], ['voice.api', 'voice'],
+        ['marking.mode', 'marking'], ['marking.url', 'marking'], ['marking.root', 'marking'], ['marking.device', 'marking'],
         ['keys.openai', 'keys'], ['remesh.enabled', 'keys'], ['keys.meshy', 'keys'], ['remesh.maxUploadMB', 'keys'],
         ['video.fal.enabled', 'keys'], ['keys.fal', 'keys'], ['video.fal.audio', 'keys'],
         ['checkpoints.enabled', 'storage'], ['checkpoints.keep', 'storage'], ['checkpoints.maxGB', 'storage'],
@@ -290,6 +292,7 @@
         if (setActive === 'keys' && typeof refreshRemeshBalance === 'function') refreshRemeshBalance();
         if (setActive === 'connections' && window.__remoteUi) window.__remoteUi.refresh();   // <r1-remote>
         if (setActive === 'voice' && window.__voSettings) window.__voSettings.load();
+        if (setActive === 'marking' && window.__markingUi) window.__markingUi.load();   // M2b
         if (setActive === 'storage' && window.__cacheClean) window.__cacheClean.refresh();   // F2.9: read once each time the section opens
         if (setActive === 'general') fillVersion();   // F6.8: read once each time the section opens, no timer
       }
@@ -340,7 +343,7 @@
       const SET_DEFAULT = { 'gates.vision': 'focused', 'unreal.brushTarget': 'blender', 'unreal.visionMode': 'camera', 'orchestrator.historyMessages': 3, 'orchestrator.stepTimeoutS': 300, 'orchestrator.maxToolCalls': 3,
         'orchestrator.maxToolCallsAuto': 8, 'checkpoints.keep': 10, 'checkpoints.maxGB': 2, 'remesh.maxUploadMB': 60, 'unreal.visionWidth': 1280, 'unreal.visionHeight': 720 };
       // controls with their own save path: seats (gated), keys / endpoints (field components), the theme, the phone switch, the voice pane, page state, the Copilot toggle
-      const SET_OWN = /^(keys|seats|page|voice|remote|workflows)\.|^endpoints\.|^ui\.theme$|^gates\.mode$/;
+      const SET_OWN = /^(keys|seats|page|voice|marking|remote|workflows)\.|^endpoints\.|^ui\.theme$|^gates\.mode$/;
       function readControl(el) {
         if (el.type === 'checkbox') return !!el.checked;
         if (el.type === 'number') return el.value === '' ? NaN : Number(el.value);
@@ -1409,6 +1412,13 @@
       // </r4e-brush-save>
 
       // <fixlist-caches>
+      // <v1102-size>
+      function fmtSize(bytes) {
+        const n = Number(bytes) || 0;
+        if (n === 0) return '0 KB';
+        return n < 104858 ? Math.max(1, Math.round(n / 1024)) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
+      }
+      // </v1102-size>
       // F2.9: Settings > Storage "Cached previews": orphaned poster JPEGs and preview GLBs. The server counts them (GET /storage/caches), Delete asks first.
       function makeCacheClean(deps) {
         const doc = deps.doc;
@@ -1416,9 +1426,8 @@
         if (!btn || !res || !ask) return { refresh: function () { return Promise.resolve(); } };
         const askText = ask.querySelector('[data-clean="text"]'), go = ask.querySelector('[data-clean="go"]'), cancel = ask.querySelector('[data-clean="cancel"]');
         let info = { count: 0, bytes: 0 }, busy = false;
-        function mb(n) { return (Number(n || 0) / 1048576).toFixed(1); }
         function paint() {
-          if (info.count > 0) { btn.textContent = 'Clean caches \u00b7 frees ' + mb(info.bytes) + ' MB'; btn.disabled = busy; btn.removeAttribute('title'); }
+          if (info.count > 0) { btn.textContent = 'Clean caches \u00b7 frees ' + fmtSize(info.bytes); btn.disabled = busy; btn.removeAttribute('title'); }
           else { btn.textContent = 'Nothing to clean'; btn.disabled = true; btn.title = 'No orphaned preview files: every cached preview still belongs to a brush, character or asset.'; }
         }
         async function refresh() {
@@ -1431,7 +1440,7 @@
         }
         btn.addEventListener('click', function () {
           if (busy || info.count < 1) return;
-          askText.textContent = 'Delete ' + info.count + ' cached file' + (info.count === 1 ? '' : 's') + ' (' + mb(info.bytes) + ' MB)? Phoenix rebuilds them when needed. Takes in sounds/vo are not touched.';
+          askText.textContent = 'Delete ' + info.count + ' cached file' + (info.count === 1 ? '' : 's') + ' (' + fmtSize(info.bytes) + ')? Phoenix rebuilds them when needed. Takes in sounds/vo are not touched.';
           ask.hidden = false;
         });
         cancel.addEventListener('click', function () { ask.hidden = true; });
@@ -1443,7 +1452,7 @@
             const r = await deps.fetch('/storage/caches/clean', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
             const j = await r.json();
             if (r.ok && j && j.ok) {
-              msg = 'Freed ' + mb(j.freed) + ' MB.';
+              msg = 'Freed ' + fmtSize(j.freed) + '.';
               if (Array.isArray(j.failed) && j.failed.length) msg += ' ' + j.failed.length + ' could not be deleted: ' + String(j.failed[0].error || j.failed[0].file || '');
             } else msg = 'Could not clean: ' + ((j && j.error) || ('HTTP ' + r.status));
           } catch (e) { msg = 'Could not clean: ' + String((e && e.message) || e); }

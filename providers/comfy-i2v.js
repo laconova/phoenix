@@ -137,7 +137,7 @@ function create(deps) {
       if (!r.ok) throw new Error('HTTP ' + r.status);
       info = await r.json();
     } catch (_) {
-      return { ok: false, base, reason: 'ComfyUI at ' + base + ' is not answering — start it, or fix endpoints.comfyui in phoenix-config.json.' };
+      return { ok: false, base, reason: 'ComfyUI at ' + base + ' is not answering — start it, or set its address in Settings → Connections → ComfyUI.' };
     }
     const dep = workflows.checkDeps(entry, info);
     if (dep.missing_models.length || dep.missing_nodes.length) {
@@ -381,6 +381,10 @@ function create(deps) {
         const w = writeClip(buf, req.prompt, ext);
         partFiles = [w.part];
         fs.writeFileSync(w.part, buf);
+        // Art. 50(2): mark the clip while it is still the .part (the Library never sees an unmarked clip); a failing mark keeps the file (Q5).
+        // mime from the real extension: .mp4 only - anything else is left for markOutput to refuse honestly.
+        const marking = require('../marking');
+        let marked; try { marked = marking.flagOf(await marking.markOutput(w.part, 'video', { mime: ext === '.mp4' ? 'video/mp4' : undefined, title: path.basename(w.abs) })); } catch (_) { marked = marking.flagOf(null); }
         const notes = [];
         // LC2f (T9-1): ONE file, the model's sound kept. Whether the shot starts muted is the shot's choice (req.audio, or the keepAudio config) and the shot has no voice lines.
         const hasVoice = (Array.isArray(req.lines) ? req.lines : []).some(l => l && (l.take || String(l.line || '').trim()));
@@ -399,9 +403,9 @@ function create(deps) {
           const u = storyboard.updateShot(req.boardId, req.shotId, { clip: Object.assign({ path: rel, backend: ID, made_at: new Date().toISOString() }, typeof muted === 'boolean' ? { muted } : {}) });
           if (!u.ok) return fail('the clip was made but could not be linked to the shot, so it was removed again: ' + u.error);   // the finally removes the files again: no orphan, no record
         }
-        try { records.appendRecord({ kind: 'video', path: usedAbs, workflow: entry.id, backend: ID, prompt: req.prompt, seed, parent: req.startImage, category: 'storyboard' }); } catch (_) { /* a failing record never fails a clip */ }
+        try { records.appendRecord({ kind: 'video', path: usedAbs, workflow: entry.id, backend: ID, prompt: req.prompt, seed, parent: req.startImage, category: 'storyboard', marked }); } catch (_) { /* a failing record never fails a clip */ }
         success = true;
-        return { ok: true, path: rel, abs: usedAbs, seed, frames, seconds: got, muted, note: notes.join(' ') };
+        return { ok: true, path: rel, abs: usedAbs, seed, frames, seconds: got, muted, note: notes.join(' '), marked };
       } catch (e) {
         if (signal.aborted || (e && e.aborted)) { if (promptId) cancelInfo = await cancelPrompt(base, promptId, cms); return stopped(); }   // any error that lands inside a Stop is the Stop
         // LC2i: a prompt that was submitted and did not END conclusively (anything but ComfyUI's own "execution failed" answer: a timeout, 5 failed status checks, a stalled download) is cancelled

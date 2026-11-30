@@ -144,6 +144,7 @@
         <button type="button" class="btn btn-ghost" data-sec="brains"><span class="set-nav-label">Brains</span><span class="set-nav-sub">· seats</span><span class="set-nav-count" hidden></span></button>
         <button type="button" class="btn btn-ghost" data-sec="connections"><span class="set-nav-label">Connections</span><span class="set-nav-sub">· ComfyUI, Blender, Unreal, MCP</span><span class="set-nav-count" hidden></span></button>
         <button type="button" class="btn btn-ghost" data-sec="voice"><span class="set-nav-label">Voice engines</span><span class="set-nav-count" hidden></span></button>
+        <button type="button" class="btn btn-ghost" data-sec="marking"><span class="set-nav-label">Content marking</span><span class="set-nav-count" hidden></span></button>
         <button type="button" class="btn btn-ghost" data-sec="keys"><span class="set-nav-label">Cloud &amp; keys</span><span id="set-badge-keys" class="set-badge" hidden></span><span class="set-nav-count" hidden></span></button>
         <button type="button" class="btn btn-ghost" data-sec="storage"><span class="set-nav-label">Storage &amp; checkpoints</span><span class="set-nav-count" hidden></span></button>
         <span class="set-nav-spacer"></span>
@@ -310,13 +311,75 @@
               <label class="srow-label" for="vs-port">Port</label>
               <div class="srow-ctl"><input type="number" id="vs-port" data-setting="voice.port" min="1024" max="65535" step="1" value="8091"></div>
             </div>
-            <div class="srow srow-toggle">
-              <label class="srow-label" for="vs-watermark">Mark generated speech as AI (Perth watermark)</label>
-              <div class="srow-ctl"><input type="checkbox" class="toggle" id="vs-watermark" data-setting="voice.watermark" checked></div>
-              <div class="srow-hint">Recommended. Turn off only for your own private use.</div>
+            <div class="srow">
+              <label class="srow-label" for="vs-api">Speech server (CrispASR)</label>
+              <div class="srow-ctl"><input id="vs-api" type="text" data-setting="voice.api" placeholder="http://host:port" autocomplete="off" spellcheck="false"></div>
+              <div class="srow-hint">For CrispASR voices and voice packs. Leave empty if you only use Chatterbox.</div>
             </div>
             <p class="snote">Cloning: your own voice, your characters &mdash; or a voice you have the person's consent for.</p>
             <div id="vs-err" class="srow-err" role="status" aria-live="polite" hidden></div>
+          </div>
+
+          <!-- Content marking (Art. 50 M2b): install the invisible-watermark engine on this PC, or point at a mark server. Installs only on click. Filled by makeMarkingSettings (js-58-marking.js). -->
+          <div class="set-pane" id="set-sec-marking" hidden>
+            <div class="srow">
+              <span class="srow-label">Status</span>
+              <div class="srow-ctl"><span id="mk-state" role="status" aria-live="polite">Not installed</span></div>
+              <div id="mk-hint" class="srow-hint" hidden></div>
+            </div>
+            <div class="srow">
+              <label class="srow-label" for="mk-mode">Where marking runs</label>
+              <div class="srow-ctl">
+                <select id="mk-mode" data-setting="marking.mode">
+                  <option value="local">This PC</option>
+                  <option value="rig">Mark server</option>
+                </select>
+              </div>
+            </div>
+            <div class="srow" id="mk-url-row" hidden>
+              <label class="srow-label" for="mk-url">Mark server address</label>
+              <div class="srow-ctl"><input type="text" id="mk-url" data-setting="marking.url" autocomplete="off" spellcheck="false" placeholder="http://host:port"></div>
+              <div class="srow-hint">A mark server (marking-engines/mark-server.js) runs the watermark on another machine. Saves on Enter or when you leave the field.</div>
+            </div>
+            <div class="srow" id="mk-device-row">
+              <label class="srow-label" for="mk-device">Device</label>
+              <div class="srow-ctl">
+                <select id="mk-device" data-setting="marking.device">
+                  <option value="cpu">CPU (default)</option>
+                  <option value="cuda">GPU (NVIDIA)</option>
+                </select>
+              </div>
+            </div>
+            <div class="srow" id="mk-root-row">
+              <label class="srow-label" for="mk-root">Install folder</label>
+              <div class="srow-ctl"><input type="text" id="mk-root" data-setting="marking.root" autocomplete="off" spellcheck="false"></div>
+              <div id="mk-disk" class="srow-hint"></div>
+            </div>
+            <div class="srow" id="mk-actions-row">
+              <span class="srow-label">Engine</span>
+              <div class="srow-ctl">
+                <button type="button" class="btn btn-primary btn-sm" id="mk-install">Install</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="mk-cancel" hidden>Cancel</button>
+                <button type="button" class="btn btn-danger btn-sm" id="mk-remove" hidden>Remove</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="mk-log-btn">Show log</button>
+              </div>
+              <div id="mk-progress" class="srow-hint" role="status" aria-live="polite" hidden></div>
+            </div>
+            <pre id="mk-log" class="snote" hidden></pre>
+            <div class="srow" id="mk-clear-lock-row" hidden>
+              <span class="srow-label">Install lock</span>
+              <div class="srow-ctl"><span id="mk-clear-lock-text"></span> <button type="button" class="btn btn-secondary btn-sm" id="mk-clear-lock">Clear install lock</button></div>
+            </div>
+            <div id="mk-err" class="srow-err" role="status" aria-live="polite" hidden></div>
+            <div class="srow mk-check-row" id="mk-check-row">
+              <span class="srow-label">Check a file</span>
+              <div class="srow-ctl">
+                <button type="button" class="btn btn-secondary btn-sm" id="mk-check-btn">Check a file…</button>
+                <input type="file" id="mk-check-file" hidden>
+              </div>
+              <div class="srow-hint">Runs on this PC (or your mark server). Nothing is uploaded anywhere else.</div>
+              <div id="mk-check-out" class="srow-hint mk-check-out" role="status" aria-live="polite"></div>
+            </div>
           </div>
 
           <div class="set-pane" id="set-sec-keys" hidden>
@@ -337,7 +400,7 @@
             <div class="srow">
               <label class="srow-label" for="remesh-key">Meshy API key</label>
               <div class="srow-ctl" id="key-meshy-host"></div>
-              <div class="srow-hint">Stored in .secrets/, never in the config.</div>
+              <div class="srow-hint">Stored in .secrets/, never in the config. Used for Remesh and Image → 3D</div>
             </div>
             <div class="srow">
               <label class="srow-label" for="remesh-maxmb">Max upload (MB)</label>
@@ -531,6 +594,7 @@
             interaction-prompt="none"
             style="width:100%;height:100%"
           ></model-viewer>
+          <div class="meshy-progress" id="meshy-progress" role="status" aria-live="polite" hidden><span id="meshy-progress-text"></span><button type="button" class="btn btn-ghost btn-sm" id="meshy-progress-cancel">Cancel</button></div>
         </div>
 
         <div class="art-panel" id="panel-scene">
@@ -682,7 +746,11 @@
                 <div id="i2i-status" class="i2i-status"></div>
         </div>
         <div class="insp-panel" data-insp="mesh">
-          <label class="insp-label" for="insp-engine-mesh">Engine</label><select class="insp-engine" id="insp-engine-mesh" data-setting="workflows.mesh"></select>
+          <div class="insp-label" id="mesh-engine-label">3D engine</div>
+          <div class="seg" id="mesh-engine" role="group" aria-labelledby="mesh-engine-label"></div>
+          <div class="insp-note" id="mesh-engine-note" role="status" aria-live="polite"></div>
+          <div class="insp-note" id="mesh-engine-scope">Only the Mesh-step buttons and the Library tile use Meshy — auto-advance and the agent always use Trellis.</div>
+          <label class="insp-label" for="insp-engine-mesh">Trellis workflow</label><select class="insp-engine" id="insp-engine-mesh" data-setting="workflows.mesh"></select>
           <span class="insp-saved" role="status" aria-live="polite"></span>
           <div class="insp-err" role="status"></div>
           <div class="art-actions" id="mesh-actions">

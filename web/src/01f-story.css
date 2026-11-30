@@ -113,6 +113,8 @@
     #panel-storyboard .sb-hintline { font-weight: 400; text-transform: none; letter-spacing: 0; color: var(--muted); font-size: var(--fs-11); }
     #panel-storyboard .sb-hint { font-size: var(--fs-11); color: var(--muted); min-height: 14px; overflow-wrap: anywhere; }
     #panel-storyboard .sb-kfline { font-size: var(--fs-11); color: var(--muted); }
+    #panel-storyboard .sb-kffit { display: flex; flex-wrap: wrap; align-items: center; gap: var(--g-8); font-size: var(--fs-11); color: var(--text); }
+    #panel-storyboard .sb-kffit[hidden] { display: none; }
     #panel-storyboard .sb-chips { display: flex; flex-wrap: wrap; gap: var(--g-6); }
     #panel-storyboard .sb-ref { display: flex; align-items: center; gap: var(--g-6); background: var(--raised); border: 1px solid var(--line); border-radius: var(--r-pill); padding: 3px var(--g-6) 3px 3px; }
     #panel-storyboard .sb-refthumb { width: var(--sb-chip-thumb); height: var(--sb-chip-thumb); border-radius: 50%; object-fit: cover; background: var(--line); display: inline-block; }

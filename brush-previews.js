@@ -1,14 +1,17 @@
 'use strict';
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const bto = require('./brush-to-unreal');
 const defaultRun = (exe, args, opts) => new Promise((resolve, reject) => {
-  const child = require('child_process').spawn(exe, args, { windowsHide: true });
+  const child = require('child_process').spawn(exe, args, { windowsHide: true, env: opts.env || process.env });
   let stdout = '', stderr = '';
   child.stdout.on('data', b => { stdout += b; }); child.stderr.on('data', b => { stderr += b; });
-  const timer = setTimeout(() => { child.kill(); reject(new Error('Preview timed out')); }, opts.timeoutMs);
-  child.on('error', e => { clearTimeout(timer); reject(e); });
-  child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+  let timedOut = false, childErr = null;
+  const timer = setTimeout(() => { timedOut = true; try { child.kill(); } catch (_) {} }, opts.timeoutMs);   // settle only on `close`: the slot + IPC dir stay until the child is really gone
+  // S12: `error` settles only a child that never started (no pid); a live child's error is kept and reported on `close`
+  child.on('error', e => { if (!child.pid) { clearTimeout(timer); reject(e); } else childErr = e; });
+  child.on('close', code => { clearTimeout(timer); if (timedOut) reject(new Error('Preview timed out')); else if (childErr) reject(childErr); else resolve({ code, stdout, stderr }); });
 });
 const deps = { run: defaultRun, getCfg: () => ({}), busy: () => false, onStatus: () => {} };
 let state, queue, failures, timer, epoch = 0;
@@ -20,7 +23,7 @@ _reset();
 function status() { return { ...state, failed: { ...state.failed } }; }
 function emit() { deps.onStatus(status()); }
 // ONE background Blender across both preview queues: the character queue running counts as busy here (lazy require: circular is fine)
-const otherRunning = () => { try { return require('./character-previews').status().running; } catch (_) { return false; } };
+const otherRunning = () => { try { if (require('./character-previews').status().running) return true; } catch (_) {} try { return require('./material-previews').blenderActive(); } catch (_) { return false; } };
 const isBusy = () => deps.busy() || otherRunning();
 function configure(o) { for (const k of ['getCfg', 'busy', 'onStatus']) if (typeof o[k] === 'function') deps[k] = o[k]; }
 function _setDeps(o) { for (const k of Object.keys(deps)) if (typeof o[k] === 'function') deps[k] = o[k]; }
@@ -48,17 +51,19 @@ async function pump(exe) {
     if (isBusy()) break;
     const item = queue.shift(); state.current = item.slug; emit();
     const out = path.join(bto.cacheDir(), item.slug + '.glb');
+    let ipc = null;
     try {
       fs.mkdirSync(bto.cacheDir(), { recursive: true });
       try { fs.unlinkSync(out); } catch (_) {}
       const args = ['--background', '--python-exit-code', '1', '--python', path.join(__dirname, 'brush_preview_export.py'), '--', path.join(bto.brushesDir(), 'phoenix_brushes.py'), path.join(bto.brushesDir(), 'lib'), item.entry.fn || 'add_' + item.slug, out];
-      const r = await deps.run(exe, args, { timeoutMs: 180000 });
+      ipc = fs.mkdtempSync(path.join(os.tmpdir(), 'phoenix-brushprev-ipc-'));
+      const r = await deps.run(exe, args, { timeoutMs: 180000, env: { ...process.env, PHOENIX_BLENDER_IPC_DIR: ipc } });
       if (generation !== epoch) return;
       if (r.code !== 0) throw new Error(String(r.stderr || r.stdout || 'Preview export failed').trim().split(/\r?\n/).pop());
       if (!fs.existsSync(out) || fs.statSync(out).size === 0) throw new Error('Blender wrote no GLB');
       fs.writeFileSync(path.join(bto.cacheDir(), item.slug + '.key'), item.key);
       delete failures[item.slug]; delete state.failed[item.slug];
-    } catch (e) { failures[item.slug] = item.key; state.failed[item.slug] = e.message; }
+    } catch (e) { failures[item.slug] = item.key; state.failed[item.slug] = e.message; } finally { if (ipc) { try { fs.rmSync(ipc, { recursive: true, force: true }); } catch (_) {} } }
     try {
       // the brush changed while it rendered: render the new key in this same run
       const cur = bto.brushKey(item.slug);
@@ -73,4 +78,4 @@ async function pump(exe) {
   if (queue.length) { timer = setTimeout(() => kick('idle'), 1000); timer.unref(); }
 }
 function retry(slug) { delete failures[slug]; delete state.failed[slug]; return kick('retry'); }
-module.exports = { configure, _setDeps, _reset, kick, retry, status };
+module.exports = { configure, _setDeps, _reset, kick, retry, status, _defaultRun: defaultRun };

@@ -125,5 +125,5 @@ module.exports = {
   health: () => { read(); return { unreadable }; },
   clear: () => { resetMem(); lastGood = { tasks: {}, intents: {} }; unreadable = false; const f = file(); const tmp = f + '.tmp-' + process.pid; try { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(tmp, JSON.stringify({ tasks: {}, intents: {} })); fs.renameSync(tmp, f); } catch (_) { try { fs.unlinkSync(tmp); } catch (__) { /* gone */ } } },
   pendingUnsaved: () => !memEmpty(),
-  _file: file, KEEP_MS, HOLD_MS, MAX_ENTRIES,
+  file, _file: file, KEEP_MS, HOLD_MS, MAX_ENTRIES,
 };

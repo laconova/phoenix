@@ -15,7 +15,7 @@
  *   schlaegt jeden default_value. Also erst den Link trennen, dann auf 0 setzen.
  *
  *   Rinde, Stein, Laub, Erde — nichts davon ist metallisch. Wer echtes Metall braucht, setzt
- *   es ueber die Material-Palette (M_Metal_Iron etc.), nicht ueber einen Trellis-Zufall.
+ *   es ueber die Material-Palette (eigene Eintraege), nicht ueber einen Trellis-Zufall.
  */
 
 /**

@@ -158,6 +158,7 @@
         async function loadData() {
           const got = await Promise.all([getJson('/characters'), getJson('/custom-rigs'), getJson('/animations')]);
           if (got[0] && Array.isArray(got[0].characters)) S.chars = got[0].characters;
+          if (got[0] && got[0].previews) S.previews = got[0].previews;   // F7: why a preview may be missing (Blender path ...)
           if (got[1] && Array.isArray(got[1].folders)) S.folders = got[1].folders;
           if (got[2] && Array.isArray(got[2].animations)) S.anims = got[2].animations;
           if (S.sel.makehuman && !S.chars.some(function (c) { return c.name === S.sel.makehuman; })) S.sel.makehuman = '';
@@ -578,7 +579,8 @@
             if (S.buildUrl && S.buildKey === curKey()) url = S.buildUrl;
             else { const c = curSaved(); if (c && c.posterStamp && !S.posterDead[posterKey(c)]) { url = posterSrc(c); S.posterShown = c; } }
           }
-          ph.textContent = S.source === 'makehuman' ? 'No preview yet — build one on the right.' : 'Custom rigs have no preview image.';
+          const why = (S.source === 'makehuman' && !url) ? charPreviewReason(S.previews, (curSaved() || {}).name || '') : '';   // F7
+          ph.textContent = S.source === 'makehuman' ? (why || 'No preview yet — build one on the right.') : 'Custom rigs have no preview image.';
           img.hidden = !url; ph.hidden = !!url;
           if (url && img.getAttribute('src') !== url) img.src = url;
         }
@@ -847,7 +849,7 @@
               C['ch-save-form'].hidden = false; C['ch-save-name'].value = name; saveCheck();
               return;
             }
-            S.chars = j.characters;
+            S.chars = j.characters; if (j.previews) S.previews = j.previews;
             if ((S.chars || []).some(function (c) { return c.name === name; })) { setStatus('Saved "' + name + '".'); S.draftOpen = false; return refresh(name); }
             const st = C['ch-status']; if (st) { st.textContent = 'The connection dropped during the save and "' + name + '" is not in the list. Save it again.'; st.classList.add('ch-bad'); }
             C['ch-save-form'].hidden = false; C['ch-save-name'].value = name; saveCheck();

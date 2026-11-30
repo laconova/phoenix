@@ -73,3 +73,7 @@ capabilities.json
 character-previews/
 poster-cache/
 levels/
+
+# runtime caches + marking engine (added for 1.10.2, from the dev tree)
+material-previews/
+/mark-engine/

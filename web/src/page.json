@@ -19,6 +19,7 @@
   "js-50-menu.js",
   "js-55-troubleshooter.js",
   "js-57-settings-form.js",
+  "js-58-marking.js",
   "js-60-feedback.js",
   "js-62-artifact-display.js",
   "js-65-checkpoints.js",
@@ -31,6 +32,7 @@
   "js-86-library-page.js",
   "js-87-library-media.js",
   "js-88-levels.js",
+  "js-89-meshy.js",
   "js-90-stage-picker.js",
   "zz-tail.html"
 ]

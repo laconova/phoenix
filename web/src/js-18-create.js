@@ -11,6 +11,7 @@
           const item = { kind: 'stage', stage: e.id, n: e.n, label: e.n + ' · ' + e.label, state: state, current: s.current === e.id, line: line };
           if (e.id === 'scene') item.dot = s.blender || 'unknown';
           out.push(item);
+          if (e.id === 'image' && s.imageJob != null) out.push({ kind: 'stop', stage: 'image', label: 'Stop' });
           if (GATE_NEXT[e.id] && (s.gates || {})[e.id] === true) {
             const waiting = s.awaiting === e.id;
             out.push({ kind: 'gate', gate: e.id, label: 'Gate · your OK', waiting: waiting, line: waiting ? ({ prompt: 'Prompt → Image', image: 'Image → Mesh', mesh: 'Mesh → Scene' })[e.id] : '', approve: waiting ? GATE_NEXT[e.id] : null });
@@ -41,12 +42,38 @@
       function rightMode(workspace, createRight) { return workspace === 'create' ? (createRight === 'library' ? 'library' : 'inspector') : 'library'; }
       // </create-pure>
 
+      // <v1102-stop>
+      function imageJobAfter(cur, rec) {
+        if (!rec || typeof rec !== 'object' || rec.cat !== 'job') return cur;
+        if (rec.phase === 'start' && rec.tool === 'generate_image') return rec.id;
+        if ((rec.phase === 'done' || rec.phase === 'error') && rec.id === cur) return null;
+        return cur;
+      }
+      function stopResultText(data) {
+        data = data || {};
+        if (data.stopped) return 'Stopped the ' + (data.stage || 'running') + ' stage. ComfyUI: ' + data.comfyui + '.';
+        if (data.job) {
+          const secs = Math.round((data.job.runningMs || 0) / 1000);
+          return 'Job #' + data.job.id + ' (' + data.job.label + ') is still in the slot after ' + secs +
+            's, but no compute stage is active right now — it is between stages or waiting at a gate. ' +
+            'Nothing to interrupt at this moment; try again once a stage is running.';
+        }
+        return 'Nothing is running — no job, no stage.';
+      }
+      // </v1102-stop>
+
       // <create-ui>
       function renderPipelineBar(doc, root, items, on) {
         if (!root) return;
         root.textContent = '';
         function el(tag, cls, text) { const e = doc.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
         items.forEach(function (item) {
+          if (item.kind === 'stop') {
+            const sb = el('button', 'btn btn-danger btn-sm', item.label); sb.type = 'button'; sb.setAttribute('type', 'button');
+            sb.setAttribute('data-pipe-stop', item.stage); sb.setAttribute('aria-label', 'Stop the image generation');
+            sb.addEventListener('click', function () { sb.disabled = true; on.stop(); });
+            root.appendChild(sb); return;
+          }
           const stage = item.kind === 'stage';
           const card = el(stage ? 'button' : 'div', stage ? null : 'pipe-gate');
           if (stage) {
@@ -83,7 +110,7 @@
         const b = selector && d.doc.querySelector(selector); if (b) b.click();
       }
       function makeCreatePipeline(d) {
-        const s = { current: 'prompt', running: null, have: {}, approved: false, gates: {}, awaiting: null, engines: {}, blender: 'unknown' };
+        const s = { current: 'prompt', running: null, have: {}, approved: false, gates: {}, awaiting: null, engines: {}, blender: 'unknown', imageJob: null };
         function view() { return pipelineView(s); }
         let renderedKey, waiting = null, deferred = null;
         function reveal() {
@@ -92,14 +119,14 @@
           if (card) card.scrollIntoView({ block: 'nearest', inline: 'nearest' });
           deferred = null;
         }
-        function render() { const items = view(), key = JSON.stringify(items); if (key === renderedKey) return; renderPipelineBar(d.doc, d.root, items, { stage: function (t) { d.switchTab(t); }, approve: function (g) { runGateApprove(g, d); } }); renderedKey = key;
+        function render() { const items = view(), key = JSON.stringify(items); if (key === renderedKey) return; renderPipelineBar(d.doc, d.root, items, { stage: function (t) { d.switchTab(t); }, approve: function (g) { runGateApprove(g, d); }, stop: function () { if (d.stop) d.stop(); } }); renderedKey = key;
           const next = items.find(function (i) { return i.kind === 'gate' && i.waiting; });
           const gate = next ? next.gate : null;
           if (gate !== waiting) { deferred = gate; reveal(); }
           waiting = gate;
         }
         function set(patch) { Object.keys(patch).forEach(function (k) { s[k] = ['have', 'gates', 'engines'].indexOf(k) >= 0 ? Object.assign({}, s[k], patch[k]) : patch[k]; }); render(); }
-        render(); return { set: set, view: view, render: render, reveal: reveal };
+        render(); return { set: set, view: view, render: render, reveal: reveal, get: function () { return s.imageJob; } };
       }
       async function saveEngine(stage, id, d) {
         const req = settingBody('workflows.' + stage, id);
@@ -125,7 +152,7 @@
       }
       // </create-ui>
 
-      const createPipe = makeCreatePipeline({ doc: document, root: document.getElementById('create-pipeline'), switchTab: function (t) { switchTab(t); } });
+      const createPipe = makeCreatePipeline({ doc: document, root: document.getElementById('create-pipeline'), switchTab: function (t) { switchTab(t); }, stop: function () { runStop(); } });
       let currentTab = 'prompt', currentSub = 'view';
       function syncCreateRight() {
         const mode = rightMode(shellState.workspace, window.__createRight ? window.__createRight.get() : 'inspector');

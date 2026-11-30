@@ -1268,7 +1268,7 @@
         const instSel = document.createElement('select'); instSel.className = 'wf-instance-select';
         const INST_OPTS = [
           ['auto', 'Automatic (recommended)', 'Phoenix picks the ComfyUI that has all the models and the newer PyTorch; on a tie it keeps the main one.'],
-          ['main', 'Main ComfyUI', 'Always runs on the main ComfyUI (endpoints.comfyui), whatever the measurement says.'],
+          ['main', 'Main ComfyUI', 'Always runs on the main ComfyUI (Settings → Connections → ComfyUI), whatever the measurement says.'],
           ['second', 'Second ComfyUI', 'Always runs on the second ComfyUI (endpoints.comfyui_bild), whatever the measurement says.'],
         ];
         INST_OPTS.forEach(function (o) { const op = document.createElement('option'); op.value = o[0]; op.textContent = o[1]; instSel.appendChild(op); });

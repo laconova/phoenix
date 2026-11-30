@@ -174,7 +174,7 @@ async function ensureComfyUp() {
   // same base in its error, so the user knows exactly what to start.
   if (!RIG_SSH || !COMFY_SUPERVISOR) {
     // <lc2a-comfy-gone> one wording for every surface (stderr → pipeline error → chat / Image tab / storyboard keyframe)
-    const _msg = `ComfyUI is not answering at ${COMFY_BASE}. Start it (or fix endpoints.comfyui). If it runs on another machine that may stop it to free VRAM, set endpoints.rigSsh + endpoints.comfySupervisor so Phoenix restarts it by itself.`;
+    const _msg = `ComfyUI is not answering at ${COMFY_BASE}. Start it, or set its address in Settings → Connections → ComfyUI. If it runs on another machine that may stop it to free VRAM, set endpoints.rigSsh + endpoints.comfySupervisor in phoenix-config.json so Phoenix restarts it by itself.`;
     console.log(`  [comfy] ${_msg}`);
     console.error(`Stage error: ${_msg}`);   // <lt-fixes> stderr wins in pipeline.js's error, so the cause must be there too
     ensureComfyUp.lastMessage = _msg;
@@ -184,7 +184,7 @@ async function ensureComfyUp() {
   const inst = comfyInstanceFor(COMFY_BASE);
   if (!inst) {
     // <lc2a-r2> B2: same reporter as every other case — one `Stage error:` line, so chat / Image tab / keyframe show it
-    const _msg = `ComfyUI is not answering at ${COMFY_BASE} and Phoenix cannot restart it: endpoints.rigSsh (${RIG_SSH}) is set, but this port maps to no supervisor instance (8000 = trellis, 8188 = bild). Start ComfyUI yourself or fix endpoints.comfyui.`;
+    const _msg = `ComfyUI is not answering at ${COMFY_BASE} and Phoenix cannot restart it: endpoints.rigSsh (${RIG_SSH}) is set, but this port maps to no supervisor instance (8000 = trellis, 8188 = bild). Start ComfyUI yourself or check its address in Settings → Connections → ComfyUI.`;
     console.log(`  [comfy] ${COMFY_BASE} is down and maps to no known supervisor instance — not auto-started. ${_msg}`);
     console.error(`Stage error: ${_msg}`);
     ensureComfyUp.lastMessage = _msg;
@@ -523,7 +523,12 @@ async function runFlux(session) {
     const sfx     = wfEntry.id === 'flux_klein' ? 'flux' : String(wfEntry.id).replace(/[^a-z0-9_]+/gi, '_');
     const outPath = path.join(outDir, `${slug(session.userPrompt)}_${nowStamp()}_${rand}_${sfx}.png`);
     fs.writeFileSync(outPath, imgData);
-    try { records.appendRecord({ kind: 'image', path: outPath, workflow: wfEntry.id, prompt: session.imagePrompt, seed: session.fluxSeed, parent: null, category: session.category }); } catch (_) {}
+    // Art. 50(2): mark the FINAL bytes (watermark + C2PA) before the record; a failing/rejecting mark never loses the file
+    const marking = require('./marking');
+    let marked, rawMark = null; try { rawMark = await marking.markOutput(outPath, 'image'); marked = marking.flagOf(rawMark); } catch (_) { marked = marking.flagOf(null); }
+    // the server cannot see this child's in-process hint hook: one machine line it turns into the once-per-process notice (S4)
+    try { if (marking.unmarkedDue(rawMark)) process.stdout.write('PHOENIX_UNMARKED: image\n'); } catch (_) {}
+    try { records.appendRecord({ kind: 'image', path: outPath, workflow: wfEntry.id, prompt: session.imagePrompt, seed: session.fluxSeed, parent: null, category: session.category, marked }); } catch (_) {}
     return outPath;
   });
 }

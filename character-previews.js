@@ -6,17 +6,20 @@
 // One Blender at a time; waits while Phoenix is busy; a failed export leaves no .key and no partial GLB, and the same key is not retried
 // until it changes or retry(name) is called.
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const characters = require('./characters');
 
 const previewDir = () => process.env.PHOENIX_CHARACTER_PREVIEW_DIR || path.join(__dirname, 'character-previews');
 const defaultRun = (exe, args, opts) => new Promise((resolve, reject) => {
-  const child = require('child_process').spawn(exe, args, { windowsHide: true });
+  const child = require('child_process').spawn(exe, args, { windowsHide: true, env: opts.env || process.env });
   let stdout = '', stderr = '';
   child.stdout.on('data', b => { stdout += b; }); child.stderr.on('data', b => { stderr += b; });
-  const timer = setTimeout(() => { child.kill(); reject(new Error('Preview timed out')); }, opts.timeoutMs);
-  child.on('error', e => { clearTimeout(timer); reject(e); });
-  child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+  let timedOut = false, childErr = null;
+  const timer = setTimeout(() => { timedOut = true; try { child.kill(); } catch (_) {} }, opts.timeoutMs);   // settle only on `close`: the slot + IPC dir stay until the child is really gone
+  // S12: `error` settles only a child that never started (no pid); a live child's error is kept and reported on `close`
+  child.on('error', e => { if (!child.pid) { clearTimeout(timer); reject(e); } else childErr = e; });
+  child.on('close', code => { clearTimeout(timer); if (timedOut) reject(new Error('Preview timed out')); else if (childErr) reject(childErr); else resolve({ code, stdout, stderr }); });
 });
 const deps = { run: defaultRun, getCfg: () => ({}), busy: () => false, onStatus: () => {} };
 let state, queue, failures, timer, epoch = 0;
@@ -28,7 +31,7 @@ _reset();
 function status() { return { ...state, failed: { ...state.failed } }; }
 function emit() { try { deps.onStatus(status()); } catch (_) { /* a broken listener never stops the queue */ } }
 // ONE background Blender across both preview queues: the brush queue running counts as busy here (lazy require: circular is fine)
-const otherRunning = () => { try { return require('./brush-previews').status().running; } catch (_) { return false; } };
+const otherRunning = () => { try { if (require('./brush-previews').status().running) return true; } catch (_) {} try { return require('./material-previews').blenderActive(); } catch (_) { return false; } };
 const isBusy = () => deps.busy() || otherRunning();
 function configure(o) { for (const k of ['getCfg', 'busy', 'onStatus']) if (typeof o[k] === 'function') deps[k] = o[k]; }
 function _setDeps(o) { for (const k of Object.keys(deps)) if (typeof o[k] === 'function') deps[k] = o[k]; }
@@ -81,6 +84,7 @@ async function pump(exe) {
     if (isBusy()) break;
     const item = queue.shift(); state.current = item.name; emit();
     const dir = previewDir(), out = path.join(dir, item.name + '.glb'), keyFile = path.join(dir, item.name + '.key');
+    let ipc = null;
     try {
       const blend = characters.charPath(item.name);
       // trashed / renamed while it waited in the queue: nothing to export, and not a failure either (same rule as after the run)
@@ -89,7 +93,8 @@ async function pump(exe) {
       try { fs.unlinkSync(out); } catch (_) {}
       try { fs.unlinkSync(keyFile); } catch (_) {}
       const args = ['--background', blend, '--python-exit-code', '1', '--python', path.join(__dirname, 'character_preview_export.py'), '--', out];
-      const r = await deps.run(exe, args, { timeoutMs: 180000 });
+      ipc = fs.mkdtempSync(path.join(os.tmpdir(), 'phoenix-charprev-ipc-'));
+      const r = await deps.run(exe, args, { timeoutMs: 180000, env: { ...process.env, PHOENIX_BLENDER_IPC_DIR: ipc } });
       if (generation !== epoch) return;
       // renamed, trashed or changed while it rendered: the output belongs to nothing now, drop it (no failure)
       if (characterKey(item.name) !== item.key) { try { fs.unlinkSync(out); } catch (_) {} try { fs.unlinkSync(keyFile); } catch (_) {} }
@@ -103,7 +108,7 @@ async function pump(exe) {
       failures[item.name] = item.key; state.failed[item.name] = e.message;
       try { fs.unlinkSync(out); } catch (_) {}
       try { fs.unlinkSync(keyFile); } catch (_) {}
-    }
+    } finally { if (ipc) { try { fs.rmSync(ipc, { recursive: true, force: true }); } catch (_) {} } }
     try {
       // the character changed while it rendered: render the new key in this same run
       const cur = characterKey(item.name);
@@ -116,4 +121,4 @@ async function pump(exe) {
 }
 
 function retry(name) { delete failures[name]; delete state.failed[name]; return kick('retry'); }
-module.exports = { configure, _setDeps, _reset, kick, retry, status, previewDir, characterKey, glbFresh };
+module.exports = { configure, _setDeps, _reset, kick, retry, status, previewDir, characterKey, glbFresh, _defaultRun: defaultRun };

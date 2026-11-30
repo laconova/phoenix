@@ -218,13 +218,14 @@
         try {
           const j = await (await fetch('/mcp/status')).json();
           if (pageActivity() !== was) return;   // G6: a newer action began (or one ended) while the answer was on its way: reconcile nothing from a reading older than the page's own state
+          { const want = { imageJob: (j && j.job && j.job.tool === 'generate_image') ? j.job.id : null }; if (typeof createPipe.get === 'function' ? createPipe.get() !== want.imageJob : want.imageJob != null) createPipe.set(want); }   // F1: the Stop button follows the server's own slot after a reconnect (an idle server clears it below)
           if (j && j.busy === false) {   // R2: nothing is running on the server, so a save the page still waits for lost its answer with the stream
             stopReconcile();
             settleLostSaves();
           } else if (j && j.busy === true && !reconcileClock && savesPending()) {
             reconcileClock = jobClock(reconcileTick, 3000);
           }
-          if (j && j.busy === false && !j.job) createPipe.set({ running: null });
+          if (j && j.busy === false && !j.job) createPipe.set({ running: null, imageJob: null });
           if (j && j.busy === false && blockingInFlight > 0) { blockingInFlight = 0; setInputEnabled(true); setActionsEnabled(true); }
         } catch (_) { /* unknown: leave the UI as it is */ }
       }

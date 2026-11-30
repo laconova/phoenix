@@ -4,6 +4,7 @@ const BOOT_ID = Date.now().toString(36) + '-' + process.pid.toString(36);
 
 const http = require('http');
 const fs   = require('fs');
+const os   = require('os');
 const path = require('path');
 
 const a         = require('./assistant.js');
@@ -34,16 +35,22 @@ const storyboardExport = require('./storyboard-export');   // R6: the animatic M
 const remoteAccess = require('./remote-access');   // <r1-remote> R1: use Phoenix from the phone - second loopback listener behind "tailscale serve", laptop-approved pairing
 const remoteTailscale = require('./remote-tailscale');
 const downloader = require('./downloader');   // workflow/engine acquisition core (Stage 1)
+const markManifest = require('./marking/manifest.js');   // M2b: the mark-engine registry entry (not in workflows.js: never in the Library)
+const markSettings = require('./marking/settings.js');   // M2b: Settings -> Content marking view / validation / GPU + rig probes
+const markEngine = require('./marking/engine.js');
 const statusBar = require('./status');   // <r1-shell> status bar provider system: status-providers/*.js, read by GET /status
 const blenderIpc = require('./blender-ipc');
 const brushPreviews = require('./brush-previews');
 const characterPreviews = require('./character-previews');
+const materialPreviews = require('./material-previews');
 const brushBackend = require('./brush-to-unreal');
 const libraryTrash = require('./library-trash');
 brushPreviews.configure({ getCfg: () => a.loadConfig(), busy: () => lock.isHeld() || jobs.isRunning() || deferredInFlight, onStatus: s => broadcast({ kind: 'brush-previews', ...s }) });
 // Foreground actions drive the user's GUI Blender over IPC (a different process). The background exports (brush + character previews) already yield to them
 // (busy = lock / jobs / deferred) and run one at a time across both queues, so a foreground action never waits for a background export.
 characterPreviews.configure({ getCfg: () => a.loadConfig(), busy: () => lock.isHeld() || jobs.isRunning() || deferredInFlight, onStatus: s => broadcast({ kind: 'character-previews', ...s }) });
+// v1.10.2 B: the material preview queue (Blender renders the PNG itself) - same busy expression, and it never runs beside the brush/character queues
+materialPreviews.configure({ getCfg: () => a.loadConfig(), busy: () => lock.isHeld() || jobs.isRunning() || deferredInFlight, onStatus: s => broadcast({ kind: 'material-previews', ...s }) });
 
 // <b3-acquire-log>
 // v1.10 B3 — in-memory acquire log (last 200 lines per workflow id, process lifetime only, nothing on disk)
@@ -54,14 +61,8 @@ const acquireLogs = new Map();   // workflow id → string[]
 const acquireRunning = new Set();   // <b2r-uninstall> workflow ids with an acquire in flight — an uninstall of one is refused
 const FAQ_ENTRY_BASE = 'https://github.com/laconova/phoenix/blob/master/troubleshooting/entries/';
 
-function collectConfigSecrets(node, out, depth) {
-  if (!node || typeof node !== 'object' || depth > 8) return;
-  for (const k of Object.keys(node)) {
-    const v = node[k];
-    if (typeof v === 'string') { if (/key|token|secret|password/i.test(k) && v.length >= 6) out.push(v); }
-    else if (v && typeof v === 'object') collectConfigSecrets(v, out, depth + 1);
-  }
-}
+const acquireLog = require('./acquire-log.js');   // M3a: the redaction + log-line format shared with marking-engines/install-cli.js
+const { deepRedact, acquireLogText, markTilde } = acquireLog;
 // Redactor for one acquire: secrets-store values + secret-named config fields (non-empty, >= 6 chars) + token patterns.
 function makeAcquireRedactor(cfg) {
   const vals = [];
@@ -70,31 +71,8 @@ function makeAcquireRedactor(cfg) {
       const v = providers.getKey(ref);
       if (typeof v === 'string' && v.length >= 6) vals.push(v);
     }
-  } catch (_) { /* no secrets store → patterns only */ }
-  try { collectConfigSecrets(cfg, vals, 0); } catch (_) {}
-  const uniq = Array.from(new Set(vals)).sort((x, y) => y.length - x.length);
-  return function redact(text) {
-    let t = String(text == null ? '' : text);
-    for (const v of uniq) t = t.split(v).join('[redacted]');
-    return t
-      .replace(/Bearer\s+\S+/g, '[redacted]')
-      .replace(/hf_[A-Za-z0-9]{20,}/g, '[redacted]')
-      .replace(/sk-[A-Za-z0-9_-]{20,}/g, '[redacted]')
-      .replace(/(token|key|password)=\S+/gi, '$1=[redacted]');
-  };
-}
-function deepRedact(v, redact) {
-  if (typeof v === 'string') return redact(v);
-  if (Array.isArray(v)) return v.map(x => deepRedact(x, redact));
-  if (v && typeof v === 'object') { const o = {}; for (const k of Object.keys(v)) o[k] = deepRedact(v[k], redact); return o; }
-  return v;
-}
-// One progress event → one log line (already-redacted event in): 'line' → the line; others → '[<phase>] <step> <error|warning>'.
-function acquireLogText(p) {
-  if (p.phase === 'line') return String(p.line == null ? '' : p.line);
-  const nm = (p.step && p.step.name) || '';
-  const extra = p.error || p.warning || '';
-  return ('[' + p.phase + '] ' + nm + (extra ? ' ' + extra : '')).trim();
+  } catch (_) { /* no secrets store -> patterns only */ }
+  return acquireLog.makeAcquireRedactor(cfg, vals);
 }
 function acquireLogPush(id, line) {
   let ring = acquireLogs.get(id);
@@ -106,7 +84,80 @@ function acquireFaqFields(text) {
   const faq = downloader.acquireFaq(text);
   return { faq, faq_url: faq ? FAQ_ENTRY_BASE + faq + '.md' : null };
 }
+// The one acquire run: redacted log + SSE acquire-progress for id, incl. the terminal complete|failed|cancelled event. Resolves with the status string,
+// throws Error(<redacted text>) on a hard failure. Callers: startAcquireJob (voice / ComfyUI, inside the single GENERATION slot) and startMarkInstall
+// (the mark engine, its own runner OUTSIDE that slot). signal = the AbortSignal that stops downloader.acquire.
+// hooks (optional): onProgress(p) every redacted progress event · onResult(r, {cancelled, hardFailed}) the finished run · onEnd() always, last.
+async function runAcquire(id, label, localCfg, acquireEntry, hooks, signal) {
+  const hk = hooks || {};
+  // v1.10 B3: a new acquire for this id starts a fresh log; each event is redacted, then stored + broadcast.
+  const redact0 = makeAcquireRedactor(localCfg);
+  const redact = hk.homeTilde ? ((t) => markTilde(redact0(t))) : redact0;   // the mark-engine log never shows the user's home path
+  acquireLogs.set(id, []);
+  acquireRunning.add(id);
+  try {
+    const r = await downloader.acquire(localCfg, acquireEntry, {
+      signal,
+      onProgress: (p0) => {
+        const p = deepRedact(p0, redact);
+        try { acquireLogPush(id, redact(acquireLogText(p))); } catch (_) {}
+        try { if (hk.onProgress) hk.onProgress(p); } catch (_) {}
+        broadcast({ kind: 'acquire-progress', id, ...p });
+      },
+    });
+    const cancelled = !!(r.failed && r.failed.some(f => f.cancelled));
+    const hardFailed = !cancelled && r.failed && r.failed.length > 0;
+    const failedText = hardFailed ? redact(r.failed.map(f => f.name + ' (' + f.error + ')').join('; ')) : '';
+    try { if (hk.onResult) hk.onResult(r, { cancelled, hardFailed: !!hardFailed }); } catch (_) {}
+    if (!cancelled && !hardFailed) { try { localVideoBackend.invalidate(); } catch (_) { /* re-probe the local video models now that files arrived */ } }
+    broadcast(Object.assign({ kind: 'acquire-progress', id, phase: cancelled ? 'cancelled' : (hardFailed ? 'failed' : 'complete'),
+                summary: deepRedact({ done: r.done, skipped: r.skipped, failed: r.failed, warnings: r.warnings || [] }, redact) },
+                hardFailed ? Object.assign({ label, error: failedText }, acquireFaqFields(failedText)) : {}));
+    if (hardFailed) throw new Error('acquire failed: ' + failedText);
+    return cancelled
+      ? 'acquire cancelled — ' + label
+      : 'acquired ' + label + ' — done:' + r.done.length + ' skipped:' + r.skipped.length + ((r.warnings && r.warnings.length) ? ' warnings:' + r.warnings.length : '');
+  } catch (e) {
+    const errText = redact(String((e && e.message) || e));
+    broadcast(Object.assign({ kind: 'acquire-progress', id, phase: 'failed', label, error: errText }, acquireFaqFields(errText)));
+    throw new Error(errText);   // never the raw error: jobs.js would put its message on SSE + the debug log
+  } finally {
+    acquireRunning.delete(id);
+    try { voice.invalidateFreeSpace(); } catch (_) {}   // R3-M1: the disk figure in Settings -> Voice engines is stale after an install
+    try { if (hk.onEnd) hk.onEnd(); } catch (_) {}
+  }
+}
+// Voice / ComfyUI acquires: the one acquire job of the single-slot jobs.js (a generation slot). /workflows/acquire runs through it.
+function startAcquireJob(id, label, localCfg, acquireEntry, hooks) {
+  return jobs.start({ kind: 'acquire', label }, (_jobId, signal) => runAcquire(id, label, localCfg, acquireEntry, hooks, signal));
+}
 // </b3-acquire-log>
+
+// <m2b-marking>
+// Content marking (Art. 50 M2b): the live part of the Settings view = is an install running, which step. Everything else comes from the config + disk.
+const MARK_ID = markManifest.ENTRY.id;
+const MARK_STEP_ORDER = ['venv', 'torch', 'pip', 'checkout', 'warmup', 'offline'];
+let markJobId = null, markStep = null;
+// M3a: the mark-engine install runs in its OWN runner, not in the single GENERATION slot (jobs.js): generations keep running while it installs.
+// markRun = { id: 'mark-<n>', ac, startedAt } while one runs (set synchronously, before any await). Never emits dbg 'job' events (that channel = generation slot).
+let markRun = null, markSeq = 0;
+function startMarkInstall(localCfg, acquireEntry, hooks) {
+  if (markRun || acquireRunning.has(MARK_ID)) return { started: false, reason: 'An install of content marking is already running.' };
+  const id = 'mark-' + (++markSeq);
+  const run = { id, ac: new AbortController(), startedAt: Date.now() };
+  markRun = run;
+  // the engine's installing guard (in-memory + <root>/.phoenix-installing.json, also seen by the phoenix.js child that marks images) is set by downloader.acquire itself
+  Promise.resolve()
+    .then(() => runAcquire(MARK_ID, markManifest.ENTRY.label, localCfg, acquireEntry, hooks, run.ac.signal))
+    .catch((e) => { try { console.error('[mark-install] ' + String((e && e.message) || e).slice(0, 400)); } catch (_) {} })   // already redacted + broadcast by runAcquire
+    .finally(() => { if (markRun === run) markRun = null; });
+  return { started: true, id };
+}
+const markAgainBusy = new Set();   // M3b: absolute paths a mark-again run is working on right now
+function markingView(c, probe) {
+  return markSettings.view(c, { installing: acquireRunning.has(MARK_ID), jobId: markJobId, step: markStep, probe: probe || null });
+}
+// </m2b-marking>
 
 // ─── Working dir (used for /file security checks) ─────────────────────────────
 
@@ -205,7 +256,7 @@ async function sbRunAnimaticJob(board, facts, jid, signal) {
       p = inside ? rel.split(path.sep).join('/') : res.file;
       const fp = inside ? resolveFileParam(p) : null;
       url = (fp && fp.allowed) ? '/file?p=' + encodeURIComponent(p) : null;
-      records.appendRecord({ kind: 'video', path: res.file, workflow: 'animatic', prompt: board.title, seed: null, parent: null, category: 'animatic' });
+      records.appendRecord({ kind: 'video', path: res.file, workflow: 'animatic', prompt: board.title, seed: null, parent: null, category: 'animatic', marked: res.marked });
     }
   } finally {
     const done = { board: board.id, ok: res.ok === true, stopped: res.stopped === true, path: p, url, name: res.ok ? res.name : null, warnings: Array.isArray(res.warnings) ? res.warnings : [], error: res.ok ? '' : String(res.error || ''), at: new Date().toISOString() };
@@ -320,6 +371,12 @@ function feedPipelineLine(line) {
       return [{ kind: 'notice', text: trimmed.slice('PHOENIX_NOTICE:'.length).trim() }];
     }
 
+    // ── PHOENIX_UNMARKED: (an image stage child signed but could not watermark) → the same once-per-process hint as the in-process path ──
+    if (trimmed.startsWith('PHOENIX_UNMARKED:')) {
+      try { require('./marking').hintUnmarked(); } catch (_) { /* hint is best-effort */ }
+      return [];
+    }
+
     // ── RESULT_GLB ──
     const glbMatch = line.match(/RESULT_GLB:\s*(.+\.glb)\s*$/i);
     if (glbMatch) {
@@ -348,6 +405,8 @@ function feedPipelineLine(line) {
     if (trimmed === 'POSITIVE:') {
       _pipelineState.awaitingPositive = true;
       _pipelineState.awaitingNegative = false;
+      _pipelineState.promptPositive = '';   // r2-M1: a new prompt block starts — nothing of an earlier run survives
+      _pipelineState.promptNegative = '';
       return results;
     }
     if (trimmed === 'NEGATIVE:') {
@@ -358,6 +417,15 @@ function feedPipelineLine(line) {
 
     // ── Capture next non-empty line for prompt ──
     if (trimmed !== '') {
+      // S2: a RESULT_* machine line is never the captured prompt (an empty NEGATIVE: is followed by RESULT_PROMPT_POS:)
+      if (/^RESULT_[A-Z_]+:/.test(trimmed)) {
+        const wasNeg = _pipelineState.awaitingNegative, wasPos = _pipelineState.awaitingPositive;
+        _pipelineState.awaitingPositive = false;
+        _pipelineState.awaitingNegative = false;
+        if (wasNeg) { _pipelineState.promptNegative = ''; results.push(_buildPromptArtifact()); }   // r2-M1: empty negative → the Prompt tab shows the positive alone
+        else if (wasPos) _pipelineState.promptPositive = '';
+        return results;
+      }
       if (_pipelineState.awaitingPositive) {
         _pipelineState.awaitingPositive = false;
         _pipelineState.promptPositive = trimmed;
@@ -376,6 +444,24 @@ function feedPipelineLine(line) {
   } catch (_) {
     return [];
   }
+}
+
+// S10: the SSE notice for a background-job record; a user's own Stop is no failure (null = nothing to say)
+// r3: the "Mark again" not-ready text names the place to install exactly once (the engine's own reason may already end in "— Install in Settings → Content marking")
+function _markNotReadyText(reason) {
+  const R = String(reason == null ? '' : reason).replace(/\s*[—–-]\s*Install in Settings → Content marking\.?\s*$/i, '');
+  return 'Content marking is not ready (' + R + ') — install it in Settings → Content marking, then press Mark again.';
+}
+function _jobNotice(rec) {
+  try {
+    if (!rec || rec.cat !== 'job') return null;
+    if (rec.phase === 'done') return '✅ Background job #' + rec.id + ' done' + (rec.status ? ': ' + rec.status : '');
+    if (rec.phase === 'error') {
+      if (rec.cancelled === true || /cancelled by user\s*$/.test(String(rec.error))) return null;
+      return '⚠️ Background job #' + rec.id + ' failed: ' + (rec.error || 'unknown');
+    }
+  } catch (_) { /* junk record */ }
+  return null;
 }
 
 function _buildPromptArtifact() {
@@ -867,6 +953,129 @@ const REMOTE_GONE = { error: 'Not paired - open the pairing link from Phoenix on
 const REMOTE_NO_PAID = { error: 'Only on the laptop: paid jobs (Meshy, fal.ai).' };   // LC2i: v1.10 - a paired phone starts nothing that costs money (an opt-in switch is planned)
 function remoteOk(req, res) { if (remote.authorised(req)) return true; sendJSON(res, 401, REMOTE_GONE); return false; }
 const ifStillAuthorized = (req, fn) => () => (remote.authorised(req) ? fn() : [401, REMOTE_GONE]);
+
+// <meshy-i2-3d> v1.10.2 C: Meshy image → 3D (paid cloud). The ONLY start is POST /action {action:'image_to_3d', input:{engine:'meshy',...}, confirmed:true, estimate} that passes
+// every check in meshyI2dStart(), in this order; each refusal sends nothing to Meshy. The agent / MCP tool path never reaches assistant.meshyImageTo3d().
+const MESHY_NO_KEY = 'no Meshy API key — add it in Settings → Cloud & keys';
+const MESHY_MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const meshyEstView = (e) => ({ credits: e.credits, known: e.known, line: e.line });
+// -> { abs } for an image Phoenix may send (servable root, a file, PNG / JPEG / WebP by magic bytes, <= 20 MB), else { error }
+function meshyImageCheck(rel) {
+  if (typeof rel !== 'string' || rel === '') return { error: 'image must be a path' };
+  const e = servable.servableImageError(workingDir, rel);
+  if (e) return { error: e };
+  const f = servable.resolveFileParam(workingDir, servable.relativeForm(workingDir, rel));
+  if (!f || !f.allowed) return { error: 'image is outside output/, staging/ and brush-cache/' };
+  let st;
+  try { st = fs.statSync(f.abs); } catch (_) { return { error: 'image file is gone' }; }
+  if (!st.isFile()) return { error: 'image is not a file' };
+  if (st.size > MESHY_MAX_IMAGE_BYTES) return { error: 'image is larger than 20 MB' };
+  let head = Buffer.alloc(0);
+  try { const fd = fs.openSync(f.abs, 'r'); try { const b = Buffer.alloc(16); const n = fs.readSync(fd, b, 0, 16, 0); head = b.subarray(0, n); } finally { fs.closeSync(fd); } } catch (_) { return { error: 'image file is gone' }; }
+  if (!require('./providers/meshy').sniffImage(head)) return { error: 'image is not a PNG, JPEG or WebP file' };
+  return { abs: f.abs, rel: servable.relativeForm(workingDir, rel) };
+}
+const meshySeenRequestIds = [];   // the last 200 accepted start ids (memory); the same ids also live on disk (meshy-starts.js) so a restart cannot forget them
+let meshyInFlightRid = null;   // r5b: the id of the start whose run is in flight right now ("still running" means this, not merely "seen")
+const meshyStarts = require('./meshy-starts');
+// S13: the Meshy balance the estimate shows is read at most once per 60 s per (key, endpoint); a start / its end clears it (the balance moved)
+const meshyBalanceCache = new Map();
+let meshyBalanceGen = 0;   // bumped on every invalidation: a read that started before it must not store its result
+const meshyBalanceInflight = new Map();   // r3: one read per cache key at a time - concurrent misses await the same promise
+const meshyBalanceInvalidate = () => { meshyBalanceCache.clear(); meshyBalanceInflight.clear(); meshyBalanceGen++; };
+const MESHY_BALANCE_TTL_MS = 60 * 1000;
+const meshyBalanceKey = (key, baseUrl) => require('crypto').createHash('sha256').update(String(key) + '|' + String(baseUrl || '')).digest('hex');
+async function meshyI2dStart(req, res, body) {
+  const meshy = require('./providers/meshy');
+  const input = body.input;
+  const fail = (code, obj) => sendJSON(res, code, obj.error ? Object.assign({}, obj, { error: a.scrubMeshy(obj.error) }) : obj);
+  // 1. the phone never starts a paid job (confirmed or not)
+  if (remote.isRemoteReq(req)) { sendJSON(res, 403, REMOTE_NO_PAID); return; }
+  // 1b. every confirmed start carries its own request id (a delayed or repeated POST can never start a second run)
+  if (body.confirmed === true && (typeof body.requestId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(body.requestId))) { fail(400, { error: 'The start has no valid request id — open the Meshy dialog again.' }); return; }
+  // 1c. a request id this server already accepted is never sent again - answered first, before key / options / price / image (a retry always gets the stored outcome)
+  if (body.confirmed === true) {
+    const prior = meshyStarts.has(body.requestId);
+    if (prior || meshySeenRequestIds.includes(body.requestId)) {
+      fail(409, { error: (prior && prior.outcome === 'done' && prior.taskId)
+        ? 'This start was already received and finished (Meshy task ' + prior.taskId + ') — it is not sent again.'
+        : (prior && prior.outcome === 'refunded')
+          ? 'This start was already received; the Meshy task was cancelled before it started and nothing was charged — it is not sent again.'
+        : (prior && prior.outcome === 'accepted' && meshyInFlightRid === body.requestId)
+          ? 'This start is still running' + (prior.taskId ? ' (Meshy task ' + prior.taskId + ')' : '') + ' — it is not sent again.'
+        : (prior && prior.taskId)
+          ? 'This start was already received (Meshy task ' + prior.taskId + ') — it is not sent again. Check that task on your Meshy dashboard (Tasks) before starting again; its result stays there for 3 days.'
+          : 'This start was already received — it is not sent again. It may not have reached Meshy; check your Meshy dashboard (Tasks) before starting again.', duplicate: true, outcome: prior || null });
+      return;
+    }
+  }
+  // 2. a key
+  if (!providers.getKey('meshy')) { fail(400, { error: MESHY_NO_KEY }); return; }
+  // 3. options: valid, and exactly the normalized form the user was shown
+  const n = meshy.normalizeImageTo3dOptions(input.options);
+  if (!n.ok) { fail(400, { error: n.error }); return; }
+  const est = meshy.estimateImageTo3d(n.options);
+  if (!require('util').isDeepStrictEqual(n.options, input.options)) { fail(409, { error: 'The options were not in their normalized form — check them and confirm again.', options_changed: true, options: n.options, estimate: meshyEstView(est) }); return; }
+  // 4. an explicit confirm: exactly true, top level of the body (never inside input)
+  if (body.confirmed !== true) { fail(400, { error: 'This spends Meshy credits — confirm first: ' + est.line, needs_confirm: true, estimate: meshyEstView(est) }); return; }
+  // 5. the confirm is bound to the price the server computes (null equals null)
+  const seen = body.estimate;
+  if (!seen || typeof seen !== 'object' || Array.isArray(seen) || seen.credits !== est.credits) { fail(409, { error: 'The price changed or was not confirmed — confirm again: ' + est.line, estimate_changed: true, estimate: meshyEstView(est) }); return; }
+  // 6. the image
+  const img = meshyImageCheck(input.image);
+  if (img.error) { fail(400, { error: img.error }); return; }
+  // 7. one at a time
+  if (a.meshyI2dBusy()) { fail(409, { error: 'BUSY: a Meshy image → 3D is already running' }); return; }
+  const rec = records.readRecords({ kinds: ['image', 'i2i', 'upload'] }).find(r => r.path === img.rel);
+  const isCat = (c) => { try { return typeof c === 'string' && c !== '' && Object.prototype.hasOwnProperty.call(palette.loadPalette().categories, c); } catch (_) { return false; } };
+  const category = (rec && rec.kind !== 'upload' && isCat(rec.category)) ? rec.category : (isCat(state.lastImageCategory) ? state.lastImageCategory : 'item');
+  const rid = body.requestId;   // valid: an accepted start is always confirmed
+  // S8: the id is on disk BEFORE the 202 / the paid call; when it cannot be recorded nothing is sent
+  const acc = meshyStarts.accept(rid);
+  if (!acc.ok) {
+    const sf = meshyStarts.file();
+    fail(503, { error: acc.unreadable
+      ? 'Phoenix could not record this start, so nothing was sent to Meshy: the start list ' + sf + ' is damaged or unreadable — move it aside (rename it) and try again.'
+      : 'Phoenix could not record this start, so nothing was sent to Meshy: ' + acc.error + ' (' + sf + ')' });
+    return;
+  }
+  meshySeenRequestIds.push(rid); if (meshySeenRequestIds.length > 200) meshySeenRequestIds.shift();
+  meshyInFlightRid = rid;
+  meshyBalanceInvalidate();
+  const say = (o) => { try { broadcast(rid ? Object.assign(o, { requestId: rid }) : o); } catch (_) { /* no clients */ } };
+  sendJSON(res, 202, { accepted: true });
+  (async () => {
+    let r;
+    try {
+      const jcfg = a.loadConfig();
+      r = await a.meshyImageTo3d({ image: img.abs, options: n.options, category, state }, jcfg, { uiConfirmed: true, onCreated: (taskId) => {
+        if (!meshyStarts.noteTask(rid, taskId)) say({ kind: 'notice', text: a.scrubMeshy('Meshy task ' + taskId + ' was created (paid), but Phoenix could not save it to its start list — if Phoenix restarts, find it on your Meshy dashboard (Tasks).') });
+      } });
+      // r5: a task DELETEd before it started / cancelled on Meshy charged nothing ('refunded'); a task Meshy FAILED stays 'failed'
+      const outcome = (r && r.ok) ? 'done' : ((r && r.charged === 'no' && r.code !== 'failed' && r.taskId) ? 'refunded' : 'failed');
+      meshyStarts.settle(rid, { taskId: (r && r.taskId) || null, outcome });
+      if (r.ok) {
+        a.saveState(state);
+        say({ kind: 'reply', action: 'image_to_3d', engine: 'meshy', text: a.scrubMeshy(r.text) });
+        say({ kind: 'artifact', slot: 'mesh', url: '/file?p=' + encodeURIComponent('staging/' + r.category + '/' + r.name), source: 'meshy' });
+        // the mesh gate, as for a Trellis mesh: gate on = stays staged; gate off = import under the shared lock
+        if (!(jcfg.gates && jcfg.gates.mesh === true)) {
+          await lock.acquire('an import into Blender');
+          try {
+            const imp = await pipeline.runImportStage({ stage: 'mesh', image: a.scrubMeshy(img.abs), desc: a.scrubMeshy(path.basename(img.abs, path.extname(img.abs))), cat: r.category, glb: r.abs }, { cfg: jcfg, turn: state && state.turnSeq });
+            say({ kind: 'reply', action: 'image_to_3d', engine: 'meshy', text: imp.ok ? a.scrubMeshy('Imported "' + imp.artifact + '" into the scene.' + (imp.checkpointWarning ? '\n' + imp.checkpointWarning : '')) : 'ERROR: ' + a.scrubMeshy(imp.error) });
+          } finally { lock.release(); }
+        }
+      } else {
+        say({ kind: 'reply', action: 'image_to_3d', engine: 'meshy', text: a.scrubMeshy(r.text) });
+      }
+    } catch (err) {
+      meshyStarts.settle(rid, { taskId: (r && r.taskId) || null, outcome: 'failed' });
+      say({ kind: 'error', action: 'image_to_3d', message: a.scrubMeshy((err && err.message) || err) });
+    } finally { if (meshyInFlightRid === rid) meshyInFlightRid = null; meshyBalanceInvalidate(); }
+  })();
+}
+// </meshy-i2-3d>
 
 // User-facing names of the light /action actions that take the lock with a label (shown in "Phoenix is busy: ...").
 const ACTION_LABELS = Object.freeze({
@@ -1454,6 +1663,8 @@ async function handler(req, res) {
       return;
     }
     if (action === 'remesh_asset' && remote.isRemoteReq(req)) { sendJSON(res, 403, REMOTE_NO_PAID); return; }   // LC2i: Meshy costs credits
+    // v1.10.2 C: image_to_3d with engine 'meshy' is a paid cloud job - its own checks, no Blender lock, no GPU slot (see meshyI2dStart); every other engine value stays the Trellis path
+    if (action === 'image_to_3d' && input && typeof input === 'object' && !Array.isArray(input) && input.engine === 'meshy') { await meshyI2dStart(req, res, body); return; }
 
     // v1.10 I1: generate_from_refs — every reference goes through the ONE path rule (servable.js, same texts as the storyboard route)
     // BEFORE anything is accepted or locked: a bad path is a plain 400, not a BUSY/202 followed by an error event.
@@ -1730,7 +1941,8 @@ async function handler(req, res) {
       voicesError: (v && v.error) || null,
       effects: voice.listEffects(),   // R5b: the full objects (id, label, group, description, parameter) for the one effect rack
       engines: voice.listVoice(),
-      watermark: voice.cfg().watermark !== false,
+      // M3b: true = a take will carry the AudioSeal mark (content marking is installed for audio, or a mark server is set); the Perth watermark is always off
+      watermark: (() => { try { const s = require('./marking').engineStatus(); return !!(s && s.installed === true && s.kinds && s.kinds.audio === true); } catch (_) { return false; } })(),
       takes: voice.listTakes(40),
       // VO1: local-dispatcher status line + the reference WAVs in sounds/refs/ (Chatterbox).
       dispatcher: voice.dispatcherStatus(),
@@ -1841,6 +2053,16 @@ async function handler(req, res) {
     return;
   }
 
+  // POST /sfx-discard {take} — v1.10.2 F2: throw away ONE fresh (unsaved) take; no trash, takes are transient
+  if (method === 'POST' && urlPath === '/sfx-discard') {
+    if (!isLocalRequest(req)) { sendJSON(res, 403, { error: 'Cross-site request refused.' }); return; }
+    let body = {};
+    try { body = JSON.parse(await readBody(req)); } catch (_) { /* {} */ }
+    const r = sfx.discardTake(body && body.take);
+    sendJSON(res, r.error ? ((r.code === 'TAKE_DELETE_FAILED' || r.code === 'TAKE_UNREADABLE') ? 500 : 404) : 200, r);
+    return;
+  }
+
   // POST /sfx-load {path} — the third source: an existing clip from disk
   if (method === 'POST' && urlPath === '/sfx-load') {
     let body = {};
@@ -1863,7 +2085,7 @@ async function handler(req, res) {
   if (method === 'POST' && urlPath === '/sfx-save-clip') {
     let body = {};
     try { body = JSON.parse(await readBody(req)); } catch (_) { /* {} */ }
-    const r = sfx.saveClip(body.name);
+    const r = await sfx.saveClip(body.name);
     sendJSON(res, r.error ? 400 : 200, r);
     return;
   }
@@ -2081,7 +2303,7 @@ async function handler(req, res) {
   }
   if (method === 'POST' && urlPath === '/storage/caches/clean') {
     if (!isLocalRequest(req)) { sendJSON(res, 403, { error: 'Cross-site request refused.' }); return; }
-    if (brushPreviews.status().running || characterPreviews.status().running) { sendJSON(res, 409, { ok: false, error: 'A preview export is running — try again when it has finished.' }); return; }
+    if (brushPreviews.status().running || characterPreviews.status().running || materialPreviews.status().running) { sendJSON(res, 409, { ok: false, error: 'A preview export is running — try again when it has finished.' }); return; }
     try { const r = require('./cache-clean').clean(); sendJSON(res, 200, { ok: true, removed: r.removed, freed: r.freed, failed: r.failed }); }
     catch (e) { sendJSON(res, 500, { ok: false, error: String((e && e.message) || e) }); }
     return;
@@ -2166,7 +2388,8 @@ async function handler(req, res) {
       mcp: mcpFlagsView(fresh),
       remesh: remeshView(fresh),   // M9: never the key, never the base URL
       video: videoView(fresh),     // V3: fal.ai video opt-in + "key present"; never the key
-      voice: voice.settingsView(fresh),   // VO1b: Settings -> Voice engines (local engines, install folder, free space, watermark, consent)
+      voice: voice.settingsView(fresh),   // VO1b: Settings -> Voice engines (local engines, install folder, free space, consent)
+      marking: markingView(fresh),   // M2b: Settings -> Content marking (state line, device, install folder, rig URL)
       mcpScript: path.join(workingDir, 'phoenix-mcp.js'),   // absolute path for the Settings setup lines
       endpoints: { local: (fresh.endpoints && fresh.endpoints.local) || '', comfyui: (fresh.endpoints && fresh.endpoints.comfyui) || '' },
       seats: seatsView(fresh),
@@ -2614,6 +2837,8 @@ async function handler(req, res) {
         const we = workflows.getActive('image', vcfg), R = we && we.reference;
         keyframe = { workflow: (we && we.id) || '', label: (we && (we.label || we.id)) || 'the active image workflow', mode: !R ? 'none' : (R.mode === 'img2img' ? 'img2img' : (Number(R.maxRefs) >= 1 ? 'edit' : 'none')), max_refs: R ? (Number(R.maxRefs) || 0) : 0 };
       } catch (_) { /* no workflow info: the page shows the generic line */ }
+      // v1.10.2 F3: which registry image workflows take references (the page names the one that fits when a shot has too many)
+      try { const wr = workflows.loadRegistry().workflows || {}; keyframe.ref_workflows = Object.keys(wr).filter(id => wr[id] && wr[id].stage === 'image' && wr[id].reference && typeof wr[id].reference === 'object').map(id => ({ id, label: wr[id].label || id, max_refs: Number(wr[id].reference.maxRefs) || 0 })); } catch (_) { keyframe.ref_workflows = []; }
       const lt = storyboard.listTags();   // R6: the shared own-tag list rides along with every view
       const out = { board, total_s, shots, camera_tags: lt.ok ? lt.tags : [], cast: sbCastView(board, vcfg), keyframe, video: { available: vs.available, reason: vs.reason, backend: vs.backend ? { id: vs.backend.id, label: vs.backend.label } : null } };
       if (vList.length) { const au = sbVideoState(vcfg, 'auto');   // <v2-choice> what the selector in ③ lists (absent while no backend is registered); video{} above is untouched
@@ -3009,12 +3234,27 @@ async function handler(req, res) {
 
   // ── GET /library/sounds · GET /library/sfx (<l1-library>) ─────────────────
   // The Library's Sound (= voice takes) and SFX tabs: the existing listings, one source each, no new records.
+  // M3b: each item also carries its record path and, when an audio record exists, its folded marked flag (no record = no field = "unknown", never shown as not marked).
+  const withAudioMarks = (items, dir) => {
+    let byPath = new Map();
+    try { for (const r of records.readRecords({ kinds: ['audio'] })) if (!byPath.has(r.path)) byPath.set(r.path, r); } catch (_) { byPath = new Map(); }   // newest first: the first one wins
+    return items.map((it) => {
+      const out = Object.assign({}, it);
+      try {
+        const p = records.storedPath(path.join(dir, it.file));
+        if (p) out.path = p;
+        const r = p ? byPath.get(p) : null;
+        if (r && r.marked && typeof r.marked === 'object') out.marked = r.marked;
+      } catch (_) { /* the plain listing stays */ }
+      return out;
+    });
+  };
   if (method === 'GET' && urlPath === '/library/sounds') {
-    sendJSON(res, 200, { items: voice.listTakes() });
+    sendJSON(res, 200, { items: withAudioMarks(voice.listTakes(), voice.OUT_DIR) });
     return;
   }
   if (method === 'GET' && urlPath === '/library/sfx') {
-    sendJSON(res, 200, { items: sfx.listClips() });
+    sendJSON(res, 200, { items: withAudioMarks(sfx.listClips(), sfx.CLIPS_DIR) });
     return;
   }
 
@@ -3052,10 +3292,42 @@ async function handler(req, res) {
   }
 
   // ── GET /materials ──────────────────────────────────────────────────────────
+  // v1.10.2 B: every entry carries previewKey / previewState / previewError; never sends def / file; never starts a render (only POST /materials/previews does)
   if (method === 'GET' && urlPath === '/materials') {
     let materials = [];
-    try { materials = a.listMaterialsData(); } catch (_) {}
-    sendJSON(res, 200, { materials });
+    try {
+      const list = materialPreviews.materialList();   // by list POSITION: an exact duplicate is its own entry (failed, no key), never its twin's state
+      materials = list.map((m, i) => { const info = materialPreviews.entryInfo(list, i); return { name: m.name, kind: m.kind, color: m.color, previewKey: info.key, previewState: info.state, previewError: info.error }; });
+    } catch (_) {}
+    sendJSON(res, 200, { materials, previews: materialPreviews.status() });
+    return;
+  }
+
+  // ── POST /materials/previews  {retry?} — (re)start the material preview queue; laptop only (the phone never starts a render) ──
+  if (method === 'POST' && urlPath === '/materials/previews') {
+    if (remote.isRemoteReq(req)) { sendJSON(res, 403, { error: 'Only on the laptop: rendering material previews.' }); return; }
+    if (!isLocalRequest(req)) { sendJSON(res, 403, { error: 'Cross-site request refused.' }); return; }
+    // malformed JSON / a retry that names no listed material is refused BEFORE any side effect (an empty body = {})
+    let body = {};
+    try { const raw = String((await readBody(req)) || '').trim(); body = raw ? JSON.parse(raw) : {}; } catch (_) { sendJSON(res, 400, { error: 'Invalid JSON' }); return; }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) { sendJSON(res, 400, { error: 'Invalid JSON' }); return; }
+    if (body.retry !== undefined && (typeof body.retry !== 'string' || !materialPreviews.materialList().some(m => m.name === body.retry))) { sendJSON(res, 400, { error: 'Unknown material' }); return; }
+    if (body.retry !== undefined) materialPreviews.retry(body.retry); else materialPreviews.kick('section');
+    sendJSON(res, 200, { ok: true, previews: materialPreviews.status() });
+    return;
+  }
+
+  // ── GET /material-preview?name=<n>&key=<k> — the fresh 1024 PNG (read-only, open to the phone); 404 when missing / stale / a link ──
+  if (method === 'GET' && urlPath === '/material-preview') {
+    const mn = parsedUrl.searchParams.get('name') || '', mk = parsedUrl.searchParams.get('key') || '';
+    let data = null;
+    try {
+      const entry = mn && mn === materialPreviews.safeName(mn) ? materialPreviews.materialList().find(m => m.name === mn) : null;
+      if (entry && mk && mk === materialPreviews.materialKey(entry) && materialPreviews.fresh(mn)) data = fs.readFileSync(libraryTrash.guarded(materialPreviews.previewDir(), mn + '.png'));
+    } catch (_) { data = null; }
+    if (!data) { sendJSON(res, 404, { error: 'No fresh preview for that material' }); return; }
+    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache', 'Content-Length': data.length });
+    res.end(data);
     return;
   }
 
@@ -3232,8 +3504,9 @@ async function handler(req, res) {
     const hasVideo = body && typeof body.video === 'object' && body.video !== null && !Array.isArray(body.video);
     const hasVoice = body && typeof body.voice === 'object' && body.voice !== null && !Array.isArray(body.voice);
     const hasRemote = body && typeof body.remote === 'object' && body.remote !== null && !Array.isArray(body.remote);   // <r1-remote>
+    const hasMarking = body && typeof body.marking === 'object' && body.marking !== null && !Array.isArray(body.marking);   // M2b
 
-    if (!hasGates && !hasOrch && !hasMeta && !hasEps && !hasApps && !hasFb && !hasUnreal && !hasSeats && !hasCp && !hasMcp && !hasRemesh && !hasVideo && !hasVoice && !hasRemote) {
+    if (!hasGates && !hasOrch && !hasMeta && !hasEps && !hasApps && !hasFb && !hasUnreal && !hasSeats && !hasCp && !hasMcp && !hasRemesh && !hasVideo && !hasVoice && !hasRemote && !hasMarking) {
       sendJSON(res, 400, { error: 'No settings provided.' });
       return;
     }
@@ -3343,13 +3616,21 @@ async function handler(req, res) {
       }
     }
 
-    // Voice (v1.10 VO1b): { dispatcherLocal, installRoot, port, watermark, consentAck } - exactly these keys, validated in voice.js.
+    // Voice (v1.10 VO1b): { dispatcherLocal, installRoot, port, consentAck } - exactly these keys, validated in voice.js.
     // A bad field saves nothing from this request.
     let stagedVoice = null;
     if (hasVoice) {
       const vv = voice.validateSettings(body.voice);
       if (vv.error) { sendJSON(res, 400, { error: vv.error, field: vv.field }); return; }
       stagedVoice = vv.staged;
+    }
+
+    // Content marking (M2b): { mode, url, root, device } - exactly these keys, validated in marking/settings.js. A bad field saves nothing from this request.
+    let stagedMarking = null;
+    if (hasMarking) {
+      const mv = markSettings.validate(body.marking);
+      if (mv.error) { sendJSON(res, 400, { error: mv.error, field: mv.field }); return; }
+      stagedMarking = mv.staged;
     }
 
     // Validate historyMessages (cheap, synchronous)
@@ -3667,6 +3948,11 @@ async function handler(req, res) {
       if (voiceApplied.error) { sendJSON(res, 400, { error: voiceApplied.error, field: voiceApplied.field }); return; }
     }
 
+    if (hasMarking) {
+      const ma = markSettings.apply(fresh, stagedMarking, { installedDevice: markSettings.view(fresh).installedDevice });
+      if (ma.error) { sendJSON(res, 400, { error: ma.error, field: ma.field }); return; }
+    }
+
     // M1.1: the seat tests / pings above can take a minute; a workflow selected meanwhile (POST /workflows) is not ours to overwrite - POST /config never edits workflows
     const latest = a.loadConfig();
     if (latest && latest.workflows) fresh.workflows = latest.workflows; else delete fresh.workflows;
@@ -3698,6 +3984,7 @@ async function handler(req, res) {
       remesh: remeshView(fresh),
       video: videoView(fresh),
       voice: Object.assign(voice.settingsView(fresh), voiceApplied.rootChanged ? { rootChanged: voiceApplied.rootChanged } : {}),
+      marking: markingView(fresh),
       endpoints: { local: fresh.endpoints.local, comfyui: fresh.endpoints.comfyui },
       seats: seatsView(fresh),
       apps: { blender: (fresh.apps && fresh.apps.blender) || '', comfyOutput: (fresh.apps && fresh.apps.comfyOutput) || '' },
@@ -4299,40 +4586,7 @@ async function handler(req, res) {
     // AbortSignal so POST /workflows/acquire/cancel can stop it. downloader.acquire is fully async
     // (cp.spawn, not spawnSync) so it no longer freezes chat/voice/library while a multi-minute clone/
     // pip/weights fetch runs; progress + terminal state broadcast over SSE as `acquire-progress`.
-    const result = jobs.start({ kind: 'acquire', label: entry.label || id }, async (_jobId, signal) => {
-      // v1.10 B3: a new acquire for this id starts a fresh log; each event is redacted, then stored + broadcast.
-      const redact = makeAcquireRedactor(localCfg);
-      acquireLogs.set(id, []);
-      acquireRunning.add(id);
-      try {
-        const r = await downloader.acquire(localCfg, { id, ...entry }, {
-          signal,
-          onProgress: (p0) => {
-            const p = deepRedact(p0, redact);
-            try { acquireLogPush(id, redact(acquireLogText(p))); } catch (_) {}
-            broadcast({ kind: 'acquire-progress', id, ...p });
-          },
-        });
-        const cancelled = !!(r.failed && r.failed.some(f => f.cancelled));
-        const hardFailed = !cancelled && r.failed && r.failed.length > 0;
-        const failedText = hardFailed ? redact(r.failed.map(f => f.name + ' (' + f.error + ')').join('; ')) : '';
-        if (!cancelled && !hardFailed) { try { localVideoBackend.invalidate(); } catch (_) { /* re-probe the local video models now that files arrived */ } }
-        broadcast(Object.assign({ kind: 'acquire-progress', id, phase: cancelled ? 'cancelled' : (hardFailed ? 'failed' : 'complete'),
-                    summary: deepRedact({ done: r.done, skipped: r.skipped, failed: r.failed, warnings: r.warnings || [] }, redact) },
-                    hardFailed ? Object.assign({ label: entry.label || id, error: failedText }, acquireFaqFields(failedText)) : {}));
-        if (hardFailed) throw new Error('acquire failed: ' + failedText);
-        return cancelled
-          ? 'acquire cancelled — ' + (entry.label || id)
-          : 'acquired ' + (entry.label || id) + ' — done:' + r.done.length + ' skipped:' + r.skipped.length + ((r.warnings && r.warnings.length) ? ' warnings:' + r.warnings.length : '');
-      } catch (e) {
-        const errText = redact(String((e && e.message) || e));
-        broadcast(Object.assign({ kind: 'acquire-progress', id, phase: 'failed', label: entry.label || id, error: errText }, acquireFaqFields(errText)));
-        throw new Error(errText);   // never the raw error: jobs.js would put its message on SSE + the debug log
-      } finally {
-        acquireRunning.delete(id);
-        try { voice.invalidateFreeSpace(); } catch (_) {}   // R3-M1: the disk figure in Settings -> Voice engines is stale after an install
-      }
-    });
+    const result = startAcquireJob(id, entry.label || id, localCfg, { id, ...entry });
 
     if (!result.started) { sendJSON(res, 409, { error: result.reason }); return; }
     sendJSON(res, 202, { accepted: true, id: result.id });
@@ -4348,11 +4602,239 @@ async function handler(req, res) {
     let body = {};
     try { body = JSON.parse(await readBody(req)); } catch (_) { /* {} — cancel the running job */ }
     if (body === null || typeof body !== 'object') body = {};
+    // M3a: a body id that equals the running mark install's own id (mark-<n>) cancels THAT install; any other id / no id = the generation slot only
+    if (typeof body.id === 'string' && markRun && body.id === markRun.id) {
+      try { markRun.ac.abort(); } catch (_) { /* already aborted */ }
+      sendJSON(res, 200, { cancelled: true, id: markRun.id });
+      return;
+    }
     const r = jobs.cancel(body.id);
     if (!r.ok) { sendJSON(res, 409, { error: r.reason }); return; }
     sendJSON(res, 200, { cancelled: true, id: r.id });
     return;
   }
+
+  // <m2b-marking-routes>
+  // ── GET /marking/status[?probe=1] ────────────────────────────────────────
+  // The Settings -> Content marking view. probe=1 in rig mode = ONE read-only GET <url>/health (4 s).
+  if (method === 'GET' && urlPath === '/marking/status') {
+    const cfgM = a.loadConfig();
+    let probe = null;
+    if (parsedUrl.searchParams.get('probe') === '1') {
+      const v0 = markSettings.view(cfgM);
+      if (v0.mode === 'rig' && v0.url && v0.state !== 'off') probe = await markSettings.rigHealth(v0.url);
+    }
+    sendJSON(res, 200, markingView(cfgM, probe));
+    return;
+  }
+
+  // ── POST /marking/install { device? } ────────────────────────────────────
+  // Local requests only. Installs only on this click. device cuda needs a GPU (nvidia-smi) - refused with NOTHING changed otherwise.
+  // Own runner (startMarkInstall), NOT the generation slot. Cancel = POST /marking/install/cancel (or /workflows/acquire/cancel {id:'mark-<n>'}), log = GET /workflows/acquire-log?id=mark-engine,
+  // progress = SSE acquire-progress id mark-engine.
+  if (method === 'POST' && urlPath === '/marking/install') {
+    if (!isLocalRequest(req)) { sendJSON(res, 403, { error: 'Cross-site request refused.' }); return; }
+    let body = {};
+    try { const raw = await readBody(req); body = raw && raw.trim() ? JSON.parse(raw) : {}; } catch (_) { sendJSON(res, 400, { error: 'Invalid JSON body' }); return; }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) body = {};
+    if ('device' in body && body.device !== 'cpu' && body.device !== 'cuda') { sendJSON(res, 400, { error: 'Device must be CPU or GPU.', field: 'device' }); return; }
+    const localCfg = a.loadConfig();
+    const e0 = (localCfg.marking && localCfg.marking.engine) || {};
+    const device = markManifest.normDevice('device' in body ? body.device : e0.device);
+    if (markRun || acquireRunning.has(MARK_ID)) { sendJSON(res, 409, { error: 'An install of content marking is already running.' }); return; }
+    const jr = jobs.isRunning() ? jobs.info() : null;
+    if (jr && jr.kind === 'acquire') { sendJSON(res, 409, { error: 'A model download is running — wait for it to finish.' }); return; }
+    if (deferredInFlight || jobs.isRunning() || lock.holder() === lock.GENERATION) { sendJSON(res, 409, { error: 'A generation is running — it may be marking its output right now; wait for it to finish.' }); return; }
+    if (markEngine.busy() || markAgainBusy.size > 0) { sendJSON(res, 409, { error: 'A file is being marked right now — wait for it to finish.' }); return; }
+    if (device === 'cuda') {
+      const g = markSettings.gpuPresent();
+      if (!g.ok) { sendJSON(res, 409, { error: 'No NVIDIA GPU with CUDA found on this PC \u2014 marking stays on CPU.', code: 'NO_CUDA' }); return; }
+    }
+    const acquireEntry = Object.assign({}, markManifest.ENTRY, { device });
+    const usedRoot = downloader.resolveTarget(localCfg, acquireEntry).engineRoot;
+    const result = startMarkInstall(localCfg, acquireEntry, {
+      homeTilde: true,
+      onProgress: (p) => {
+        if (p.phase === 'step-start' && p.step && MARK_STEP_ORDER.includes(p.step.name)) markStep = { name: p.step.name, index: MARK_STEP_ORDER.indexOf(p.step.name) + 1, total: MARK_STEP_ORDER.length };
+      },
+      onResult: (r, st) => {   // remember where it went and which device it is: a finished run, or a GPU build that fell back to CPU
+        if (st.cancelled || (st.hardFailed && !r.rolledBack)) return;
+        const f2 = a.loadConfig();
+        markSettings.applyInstalled(f2, { root: usedRoot, device: r.rolledBack ? 'cpu' : device });
+        a.saveConfig(f2); cfg = f2;
+      },
+      onEnd: () => { markJobId = null; markStep = null; },
+    });
+    if (!result.started) { sendJSON(res, 409, { error: result.reason }); return; }
+    markJobId = result.id;
+    sendJSON(res, 202, { accepted: true, id: result.id });
+    return;
+  }
+
+  // ── POST /marking/install/cancel ─────────────────────────────────────────
+  // Local requests only. Stops the running content marking install (its own runner; generations are not touched).
+  if (method === 'POST' && urlPath === '/marking/install/cancel') {
+    if (!isLocalRequest(req)) { sendJSON(res, 403, { error: 'Cross-site request refused.' }); return; }
+    if (!markRun) { sendJSON(res, 409, { error: 'no content marking install is running' }); return; }
+    try { markRun.ac.abort(); } catch (_) { /* already aborted */ }
+    sendJSON(res, 200, { cancelled: true, id: markRun.id });
+    return;
+  }
+
+  // ── POST /marking/uninstall { confirm:true } ─────────────────────────────
+  // Local requests only. The plan is recomputed here; the engine folders MOVE into <root>/.phoenix-trash/<time>/ - nothing is deleted.
+  if (method === 'POST' && urlPath === '/marking/uninstall') {
+    if (!isLocalRequest(req)) { sendJSON(res, 403, { error: 'Cross-site request refused.' }); return; }
+    let body;
+    try { body = JSON.parse(await readBody(req)); } catch (_) { sendJSON(res, 400, { error: 'Invalid JSON body' }); return; }
+    if (!body || body.confirm !== true) { sendJSON(res, 400, { error: 'confirm:true required \u2014 nothing was moved' }); return; }
+    const running = !!markRun || acquireRunning.has(MARK_ID), busyNow = markEngine.busy();
+    if (running) { sendJSON(res, 409, { error: 'An install of content marking is running \u2014 wait for it to finish.', moved: [] }); return; }
+    const jr = jobs.isRunning() ? jobs.info() : null;
+    if (jr && jr.kind === 'acquire') { sendJSON(res, 409, { error: 'A model download is running — wait for it to finish.', moved: [] }); return; }
+    if (deferredInFlight || jobs.isRunning() || lock.holder() === lock.GENERATION) { sendJSON(res, 409, { error: 'A generation is running — it may be marking its output right now; wait for it to finish.', moved: [] }); return; }
+    if (busyNow) { sendJSON(res, 409, { error: 'A file is being marked right now \u2014 wait for it to finish.', moved: [] }); return; }
+    const cfgU = a.loadConfig();
+    const planU = downloader.uninstallPlan(cfgU, markManifest.ENTRY, { running, busy: busyNow });
+    if (!planU.ok) { sendJSON(res, 409, { error: planU.reason, moved: [] }); return; }
+    const mv = downloader.uninstallMove(cfgU, markManifest.ENTRY, planU);
+    markSettings.invalidateFreeSpace();
+    if (!mv.ok) { sendJSON(res, 400, { error: mv.error, moved: mv.moved || [], trash: mv.trash }); return; }
+    sendJSON(res, 200, { ok: true, moved: mv.moved, trash: mv.trash, warning: planU.warning });
+    return;
+  }
+  // ── POST /marking/clear-lock { confirm:true, file } ──────────────────────
+  // Local requests only. The user's click on "Clear install lock": removes ONE stale lock file / stale reclaim mutex of the configured install folder
+  // (engine.clearStaleLock re-checks everything: the file name, that its owner is dead, that it did not change meanwhile). Nothing else is touched.
+  if (method === 'POST' && urlPath === '/marking/clear-lock') {
+    if (!isLocalRequest(req)) { sendJSON(res, 403, { error: 'Cross-site request refused.' }); return; }
+    let body;
+    try { body = JSON.parse(await readBody(req)); } catch (_) { sendJSON(res, 400, { error: 'Invalid JSON body' }); return; }
+    if (!body || typeof body !== 'object' || body.confirm !== true) { sendJSON(res, 400, { error: 'confirm:true required — nothing was removed' }); return; }
+    if (markRun || acquireRunning.has(MARK_ID)) { sendJSON(res, 409, { error: 'An install of content marking is running — the lock is in use.' }); return; }
+    const cfgL = a.loadConfig();
+    const rootL = markManifest.configuredRoot(cfgL) || markManifest.defaultRoot();
+    const rl = markEngine.clearStaleLock(rootL, body.file, { force: body.force === true });
+    if (rl.ok) { sendJSON(res, 200, { ok: true, removed: rl.removed }); return; }
+    sendJSON(res, rl.code === 'BAD_FILE' ? 400 : 409, { error: rl.error, code: rl.code });
+    return;
+  }
+
+  // ── POST /marking/mark-again { path } ────────────────────────────────────
+  // Local requests only. A Phoenix output (it has an output record WITH a marked flag) whose marking is missing gets it now: detection first, then only what is missing
+  // (marking/remark.js). Nothing is read or written while content marking is not ready; the record is updated by an appended { kind:'mark' } line.
+  if (method === 'POST' && urlPath === '/marking/mark-again') {
+    if (!isLocalRequest(req)) { sendJSON(res, 403, { error: 'Cross-site request refused.' }); return; }
+    let body;
+    try { body = JSON.parse(await readBody(req)); } catch (_) { sendJSON(res, 400, { error: 'Invalid JSON body' }); return; }
+    if (!body || typeof body !== 'object' || typeof body.path !== 'string' || !body.path) { sendJSON(res, 400, { error: 'path (a string) required' }); return; }
+    let pRel = servable.relativeForm(workingDir, body.path);
+    if (typeof pRel !== 'string' || pRel.includes('..')) { sendJSON(res, 400, { error: 'bad path' }); return; }
+    if (path.isAbsolute(pRel)) pRel = records.storedPath(pRel) || pRel;   // sounds/ and sfx/ are not servable roots: the records' own stored form
+    const recM = records.readRecords({ kinds: ['image', 'i2i', 'video', 'audio'] }).find((r) => r.path === pRel);
+    if (!recM) { sendJSON(res, 404, { error: 'This file is not in the output record — only Phoenix outputs can be marked again.' }); return; }
+    if (!recM.marked || typeof recM.marked !== 'object') { sendJSON(res, 409, { error: 'This output was made before content marking existed — there is nothing to mark again.' }); return; }
+    const kindM = recM.kind === 'video' ? 'video' : (recM.kind === 'audio' ? 'audio' : 'image');
+    const absM = path.resolve(workingDir, pRel);
+    let realM = null;
+    try { if (!fs.lstatSync(absM).isFile()) throw new Error('not a file'); realM = fs.realpathSync(absM); } catch (_) { sendJSON(res, 404, { error: 'file is missing' }); return; }
+    const insideM = (dir) => { try { const rd = fs.realpathSync(dir), rel = path.relative(rd, realM); return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel); } catch (_) { return false; } };
+    if (![path.join(workingDir, 'output'), voice.OUT_DIR, sfx.CLIPS_DIR].some(insideM)) { sendJSON(res, 403, { error: 'This file is outside the Phoenix output folders.' }); return; }
+    if (markRun || acquireRunning.has(MARK_ID)) { sendJSON(res, 409, { error: 'Content marking is being installed — press Mark again when it is ready.' }); return; }
+    // r2: the in-flight slot is taken BEFORE the (async) readiness probe, so an Install cannot slip in meanwhile (POST /marking/install refuses while this Set is non-empty)
+    const flightKey = process.platform === 'win32' ? absM.toLowerCase() : absM;
+    if (markAgainBusy.has(flightKey)) { sendJSON(res, 409, { error: 'This file is being marked right now.' }); return; }
+    markAgainBusy.add(flightKey);
+    try {
+    // readiness: nothing is read or written unless the engine can do this kind right now
+    let notReady = null;
+    {
+      const mk = require('./marking');
+      const es = mk.engineStatus();
+      const cfgR = a.loadConfig();
+      const eR = (cfgR.marking && cfgR.marking.engine && typeof cfgR.marking.engine === 'object') ? cfgR.marking.engine : {};
+      const rigUrl = typeof eR.url === 'string' ? eR.url.trim() : '';
+      if (es && /PHOENIX_MARK_ENGINE=off/.test(es.reason || '')) notReady = es.reason;
+      else if (eR.mode === 'rig' && rigUrl) {
+        const h = await markSettings.rigHealth(rigUrl);
+        if (h.ok !== true) notReady = 'the mark server is not reachable';
+        else if (h.installed === false) notReady = 'the mark server has no engine installed' + (h.reason ? ': ' + h.reason : '');
+        else if (h.kinds && h.kinds[kindM] === false) notReady = 'the mark server cannot mark ' + kindM;
+      } else if (!es || es.installed !== true || !es.kinds || es.kinds[kindM] !== true) notReady = (es && es.reason) || 'not installed';
+    }
+    if (notReady) { sendJSON(res, 409, { code: 'MARK_NOT_READY', error: _markNotReadyText(notReady) }); return; }
+    if (markRun || acquireRunning.has(MARK_ID)) { sendJSON(res, 409, { error: 'Content marking is being installed — press Mark again when it is ready.' }); return; }   // r2: re-checked after the probe
+      const optsM = {};
+      if (kindM === 'audio' && path.dirname(absM) === path.resolve(voice.OUT_DIR) && /\.wav$/i.test(absM) && !/_raw\.wav$/i.test(absM)) {
+        const rawM = absM.replace(/\.wav$/i, '_raw.wav');
+        try { if (fs.lstatSync(rawM).isFile()) optsM.upstream = rawM; } catch (_) { /* a dry take has no _raw */ }
+      }
+      const rr = await require('./marking/remark.js').remark(absM, kindM, optsM);
+      sendJSON(res, 200, { ok: rr.ok, already: rr.already, marked: rr.marked, errors: rr.errors });
+    } catch (e) {
+      sendJSON(res, 500, { error: 'could not mark the file' });
+    } finally { markAgainBusy.delete(flightKey); }
+    return;
+  }
+
+  // ── POST /marking/check?name=<file name>  (body = the raw file bytes) ─────
+  // Local requests only. "Check a file": the upload is STREAMED to a temp folder (never buffered, > 1 GiB = 413), checked (C2PA read + watermark detect) and removed again.
+  // Never writes anywhere else, never records, never marks. Rig mode: the file goes to the user's own mark server (named in the answer); otherwise nothing leaves this PC.
+  if (method === 'POST' && urlPath === '/marking/check') {
+    if (!isLocalRequest(req)) { sendJSON(res, 403, { error: 'Cross-site request refused.' }); return; }
+    const MAX_CHECK = 1024 * 1024 * 1024;
+    req.on('error', () => {});   // r7: a no-op sink in place for both 413 paths and the delayed destroy (a client reset on a paused request must never be unhandled)
+    // r6: an oversized upload is cut, not drained: stop reading, answer 413 with Connection: close, and destroy the request only after a grace period
+    // (destroying a socket with unread incoming bytes sends a RST and the client would lose the 413 it had not read yet)
+    const tooLarge413 = () => {
+      try { req.pause(); } catch (_) {}
+      res.once('finish', () => { const t = setTimeout(() => { try { req.destroy(); } catch (_) {} }, 1000); if (t.unref) t.unref(); });
+      sendJSON(res, 413, { error: 'file too large (max 1 GB)' }, { Connection: 'close' });
+    };
+    const clC = Number(req.headers['content-length']);
+    if (isFinite(clC) && clC > MAX_CHECK) { tooLarge413(); return; }
+    const nameC = (String(parsedUrl.searchParams.get('name') || '').split(/[\\/]/).pop() || '').replace(/[\u0000-\u001f\u007f]+/g, '').slice(0, 200) || 'file';
+    let dirC = null;
+    try {
+      dirC = fs.mkdtempSync(path.join(os.tmpdir(), 'phoenix-check-'));
+      const inC = path.join(dirC, 'in.bin');
+      const got = await new Promise((resolve, reject) => {
+        const ws = fs.createWriteStream(inC);
+        let n = 0, settled = false;
+        const fin = (err, v) => { if (settled) return; settled = true; if (err) reject(err); else resolve(v); };
+        ws.on('error', (e) => fin(e));
+        req.on('error', (e) => { try { ws.destroy(); } catch (_) {} fin(e); });
+        req.on('aborted', () => { try { ws.destroy(); } catch (_) {} fin(new Error('upload aborted')); });
+        req.on('data', (c) => {
+          if (settled) return;
+          n += c.length;
+          if (n > MAX_CHECK) { const e = new Error('file too large'); e.tooLarge = true; try { ws.destroy(); } catch (_) {} fin(e); return; }
+          if (!ws.write(c)) { req.pause(); ws.once('drain', () => req.resume()); }
+        });
+        req.on('end', () => { ws.end(() => fin(null, n)); });
+      });
+      if (!(got > 0)) { sendJSON(res, 400, { error: 'empty file' }); return; }
+      const chk = require('./marking/check.js');
+      let head = Buffer.alloc(0);
+      const fdC = fs.openSync(inC, 'r');
+      try { const b = Buffer.alloc(64); head = b.slice(0, fs.readSync(fdC, b, 0, 64, 0)); } finally { fs.closeSync(fdC); }
+      const tC = chk.sniff(head);
+      let useC = inC;
+      if (tC) { useC = path.join(dirC, 'in' + tC.ext); fs.renameSync(inC, useC); }
+      const resC = await chk.check(useC, { name: nameC });
+      sendJSON(res, 200, resC);
+    } catch (e) {
+      if (e && e.tooLarge) tooLarge413();   // r5: cut the upload, never drain it
+      else sendJSON(res, 500, { error: 'could not check the file' });
+    } finally {
+      if (dirC) {
+        const rmC = () => fs.rmSync(dirC, { recursive: true, force: true });
+        try { rmC(); } catch (_) { const t = setTimeout(() => { try { rmC(); } catch (__) {} }, 300); if (t.unref) t.unref(); }   // Windows: a handle may linger a moment
+      }
+    }
+    return;
+  }
+  // </m2b-marking-routes>
 
   // ── POST /seat-probe ─────────────────────────────────────────────────────
   // Body: { seat, provider, model, endpoint } → the tool-protocol test (3 tries) of a CANDIDATE seat; seat 'vision' → the
@@ -4504,6 +4986,64 @@ async function handler(req, res) {
     } catch (e) { sendJSON(res, 500, { error: a.scrubFalKey((e && e.message) || e) }); return; }   // an unexpected exception is scrubbed like every other outgoing text
   }
   // </v3-video>
+
+  // ── Meshy image → 3D (v1.10.2 C): POST /meshy-i2-3d/estimate · POST /meshy-i2-3d/cancel · GET /meshy-i2-3d/status ──
+  // The start itself is POST /action (see meshyI2dStart). estimate / status / cancel spend nothing, so the phone may use them; the cross-site guard applies to all.
+  // <meshy-i2-3d-routes>
+  if (urlPath === '/meshy-i2-3d/estimate' || urlPath === '/meshy-i2-3d/cancel' || urlPath === '/meshy-i2-3d/status') {
+    if (!isLocalRequest(req)) { sendJSON(res, 403, { error: 'Cross-site request refused.' }); return; }
+    if (urlPath === '/meshy-i2-3d/status') {
+      if (method !== 'GET') { sendJSON(res, 405, { error: 'GET only' }); return; }
+      const st = a.meshyI2dStatus();
+      if (st && st.running) { st.image = a.scrubMeshy(st.image); st.status = a.scrubMeshy(st.status); }
+      sendJSON(res, 200, st);
+      return;
+    }
+    if (method !== 'POST') { sendJSON(res, 405, { error: 'POST only' }); return; }
+    if (urlPath === '/meshy-i2-3d/cancel') {
+      const c = a.meshyI2dCancel();
+      sendJSON(res, 200, { ok: c.ok, text: a.scrubMeshy(c.text) });
+      return;
+    }
+    let body;
+    try { body = JSON.parse(await readBody(req)); } catch (_) { body = null; }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) { sendJSON(res, 400, { error: 'request body must be a JSON object' }); return; }
+    try {
+      const meshy = require('./providers/meshy');
+      const est = meshy.estimateImageTo3d(body.options);
+      if (!est.ok) { sendJSON(res, 400, { error: a.scrubMeshy(est.error) }); return; }
+      const key = providers.getKey('meshy');
+      let balance = null;
+      if (key) {
+        const ecfg = a.loadConfig();
+        const mcfg = (ecfg.meshyImageTo3d && typeof ecfg.meshyImageTo3d === 'object') ? ecfg.meshyImageTo3d : {};
+        const baseUrl = ecfg.remesh && ecfg.remesh.meshyBase;
+        const ck = meshyBalanceKey(key, baseUrl), hit = meshyBalanceCache.get(ck);
+        if (hit && Date.now() - hit.at < MESHY_BALANCE_TTL_MS) balance = hit.balance;
+        else {
+          let pr = meshyBalanceInflight.get(ck);
+          if (!pr) {
+            const gen = meshyBalanceGen;
+            pr = (async () => {
+              const b = await meshy.balance({ key, baseUrl, timeoutMs: mcfg.requestTimeoutMs });
+              if (b.ok && gen === meshyBalanceGen) meshyBalanceCache.set(ck, { balance: b.balance, at: Date.now() });   // a failed read is never cached
+              return b;
+            })();
+            meshyBalanceInflight.set(ck, pr);
+            const done = () => { if (meshyBalanceInflight.get(ck) === pr) meshyBalanceInflight.delete(ck); };
+            pr.then(done, done);
+          }
+          const b = await pr;
+          if (b.ok) balance = b.balance;
+        }
+      }
+      const out = { ok: true, credits: est.credits, known: est.known, line: est.line, options: est.options, keyPresent: !!key, balance };
+      if (body.image !== undefined && body.image !== null && body.image !== '') { const ic = meshyImageCheck(body.image); if (ic.error) out.imageError = a.scrubMeshy(ic.error); }
+      sendJSON(res, 200, out);
+    } catch (e) { sendJSON(res, 500, { error: a.scrubMeshy((e && e.message) || e) }); }
+    return;
+  }
+  // </meshy-i2-3d-routes>
 
   // ── GET /remesh-balance (v1.9 M9) ──────────────────────────────────────────
   // The Settings section's live "Meshy balance". The server calls Meshy with the stored key; the page only ever gets the number
@@ -5047,6 +5587,20 @@ a.remeshEvents.on('progress', (e) => { try { broadcast({ kind: 'notice', text: '
 a.remeshEvents.on('done', (asset) => { try { broadcast({ kind: 'notice', text: 'remesh done', progress: 'remesh', asset, done: true }); } catch (_) { /* no clients */ } });
 a.remeshEvents.on('maybe-charged', (text) => { try { broadcast({ kind: 'notice', level: 'error', text: String(text) }); } catch (_) { /* no clients */ } });
 
+// v1.10.2 C: Meshy image → 3D progress / end to the page (kind 'meshy-i2-3d'); an error that may or does cost credits is also an error notice (never only in a chat reply).
+// Everything is scrubbed: no key, no data URI.
+a.meshyI2dEvents.on('progress', (e) => { try { broadcast({ kind: 'meshy-i2-3d', phase: 'progress', pct: e.pct, status: a.scrubMeshy(e.status), image: a.scrubMeshy(e.image) }); } catch (_) { /* no clients */ } });
+a.meshyI2dEvents.on('done', (e) => {
+  try {
+    const text = a.scrubMeshy(e.text);
+    const o = { kind: 'meshy-i2-3d', phase: 'done', ok: e.ok === true, text };
+    if (e.file) o.file = a.scrubMeshy(e.file);
+    if (e.credits !== undefined) o.credits = e.credits;
+    broadcast(o);
+    if (e.ok !== true && (e.charged === 'maybe' || e.charged === 'yes')) broadcast({ kind: 'notice', level: 'error', text });
+  } catch (_) { /* no clients */ }
+});
+
 // V3: video progress / end to the page (kind 'video-progress'); a possible duplicate charge is shown as a notice, like remesh
 a.videoEvents.on('progress', (e) => { try { broadcast({ kind: 'video-progress', id: e.id, pct: e.pct, status: e.status, queuePosition: e.queuePosition }); } catch (_) { /* no clients */ } });
 a.videoEvents.on('done', (e) => { try { broadcast(Object.assign({ kind: 'video-progress', status: e.ok ? 'DONE' : 'FAILED', pct: e.ok ? 100 : null, queuePosition: null }, e)); } catch (_) { /* no clients */ } });
@@ -5108,7 +5662,7 @@ const localVideoBackend = require('./providers/comfy-i2v').create({
 function registerLocalVideo() { return registerVideoBackend(localVideoBackend); }
 // </v2-backend>
 
-module.exports = { remote, _actionLabels: ACTION_LABELS, _actionLabel: actionLabel, _safeDirName: safeDirName, _thumbFailedSize: () => thumbFailed.size, registerFalVideo, falVideoBackend, registerLocalVideo, localVideoBackend, registerVideoBackend, unregisterVideoBackend, videoBackends, NO_VIDEO_BACKEND, feedPipelineLine, _resetPipelineState, _resetCpProbeQuiet: () => { lastCpProbeFailAt = 0; }, handler, _setProviderDeps, _setMcpRenderPath };
+module.exports = { remote, _actionLabels: ACTION_LABELS, _actionLabel: actionLabel, _safeDirName: safeDirName, _thumbFailedSize: () => thumbFailed.size, registerFalVideo, falVideoBackend, registerLocalVideo, localVideoBackend, registerVideoBackend, unregisterVideoBackend, videoBackends, NO_VIDEO_BACKEND, feedPipelineLine, _resetPipelineState, _jobNotice, _markNotReadyText, _resetCpProbeQuiet: () => { lastCpProbeFailAt = 0; }, handler, _setProviderDeps, _setMcpRenderPath };
 
 // ─── Start server (only when run directly, not when required for tests) ────────
 
@@ -5125,11 +5679,8 @@ if (require.main === module) {
       }
     }
     if (rec.cat === 'job') {
-      if (rec.phase === 'done') {
-        broadcast({ kind: 'notice', text: '✅ Background job #' + rec.id + ' done' + (rec.status ? ': ' + rec.status : '') });
-      } else if (rec.phase === 'error') {
-        broadcast({ kind: 'notice', text: '⚠️ Background job #' + rec.id + ' failed: ' + (rec.error || 'unknown') });
-      }
+      const t = _jobNotice(rec);
+      if (t) broadcast({ kind: 'notice', text: t });
     }
   });
 
@@ -5153,6 +5704,8 @@ if (require.main === module) {
     process.exit(1);
   });
 
+  try { require('./marking').sweepStaleTemps([voice.OUT_DIR, sfx.CLIPS_DIR]); } catch (_) {}   // stale mark/sign temps from a killed run
+  try { require('./marking').setUnmarkedHint((text) => broadcast({ kind: 'notice', text })); } catch (_) {}   // M2b: the first unmarked output says once how to get the watermark
   registerFalVideo();   // V3: Make video can use fal.ai once it is enabled + keyed in Settings
   registerLocalVideo(); // V2: ...and the free local preview once ComfyUI has the video models
   server.listen(7777, '127.0.0.1', () => {
@@ -5161,7 +5714,8 @@ if (require.main === module) {
     try { remote.start(!!((a.loadConfig().remote || {}).enabled)).catch(() => {}); } catch (_) { /* <r1-remote> re-point the private route when switched on; withdraw a stale one when not */ }
   });
   // VO1: the dispatcher child must not outlive Phoenix (a hard kill is covered by its stdin pipe closing).
+  process.on('exit', () => { try { materialPreviews.shutdown(); } catch (_) {} });   // v1.10.2 B: a preview Blender never outlives Phoenix
   for (const sig of ['SIGINT', 'SIGTERM']) {
-    process.on(sig, () => { Promise.resolve().then(() => voice.dispatcherShutdown()).catch(() => {}).then(() => remote.shutdown()).catch(() => {}).then(() => process.exit(0)); });
+    process.on(sig, () => { try { materialPreviews.shutdown(); } catch (_) {} Promise.resolve().then(() => voice.dispatcherShutdown()).catch(() => {}).then(() => remote.shutdown()).catch(() => {}).then(() => process.exit(0)); });
   }
 }

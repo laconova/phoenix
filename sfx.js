@@ -146,7 +146,7 @@ function wavInfo(file) {
 }
 
 function safeName(s, fallback) {
-  const v = String(s || '').replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+  const v = String(s || '').replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').replace(/^[.-]+/, '').slice(0, 60);
   return v || fallback;
 }
 
@@ -155,7 +155,7 @@ function apiBase() { return voice.apiBase(); }
 
 async function serviceJson(pathAndQuery, opts) {
   const base = apiBase();
-  if (!base) return { error: 'voice.api is not set in phoenix-config.json' };
+  if (!base) return { error: 'No speech server is set — enter its address in Settings → Voice engines → Speech server (CrispASR).' };
   try {
     const r = await voice.request(base + pathAndQuery, opts);
     let j = {};
@@ -391,18 +391,56 @@ function readTake(name) {
   return fs.readFileSync(p);
 }
 
+// v1.10.2 F2: throw away ONE fresh take (an unsaved throw). Basename only, .wav only, a real file inside TAKES_DIR (no symlink, no directory).
+// Takes are not in records.jsonl, so nothing else changes; the bench copy (adopt) is a separate file and stays.
+function discardTake(name) {
+  const raw = String(name || ''), safe = path.basename(raw);
+  const p = path.join(TAKES_DIR, safe);
+  const rel = path.relative(TAKES_DIR, p);
+  const nf = 'take not found: ' + safe;
+  if (raw !== safe || !safe.endsWith('.wav') || !rel || rel.startsWith('..') || path.isAbsolute(rel)) return { error: nf, code: 'TAKE_BAD_NAME' };
+  let st;
+  try { st = fs.lstatSync(p); } catch (e) { return { error: nf, code: e && e.code === 'ENOENT' ? 'TAKE_MISSING' : 'TAKE_UNREADABLE' }; }
+  if (!st.isFile()) return { error: nf, code: 'TAKE_NOT_A_FILE' };
+  try { fs.rmSync(p); } catch (e) { return { error: 'could not delete the take (' + ((e && e.code) || (e && e.message)) + ')', code: 'TAKE_DELETE_FAILED' }; }
+  return { ok: true, take: safe };
+}
+
 // ── the two exits ────────────────────────────────────────────────────────────
 
 // Exit 1: a soundclip. One take, no commitment.
-function saveClip(name) {
+// Art. 50(2): the saved clip is marked only when the bench source is OURS: a generated take (any kind but 'file'), or a Library clip whose origin
+// carries a Phoenix C2PA manifest. A clip the user loaded from disk (kind 'file', no library) is theirs, never marked (uploads aren't ours).
+async function isPhoenixMarked(file) {
+  try {
+    const c = await require('./marking/c2pa.js').read(file, 'audio/wav');
+    return !!(c && typeof c.claimGenerator === 'string' && c.claimGenerator.indexOf('Phoenix') === 0);
+  } catch (_) { return false; }   // read errors = not ours
+}
+async function saveClip(name) {
   const f = currentAudio();
   if (!f) return { error: 'nothing on the bench' };
   ensureDirs();
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const file = safeName(name, 'clip') + '_' + stamp + '.wav';
-  const dst = path.join(CLIPS_DIR, file);
-  fs.copyFileSync(f, dst);
-  return { ok: true, file, url: '/sfx-clip/' + encodeURIComponent(file), dir: CLIPS_DIR };
+  // never overwrite: claim a free name atomically (wx), then copy into our own reservation; a taken name gets -2, -3 ...
+  let file = null, dst = null;
+  for (let k = 1; k <= 50 && !file; k++) {
+    const nm = safeName(name, 'clip') + '_' + stamp + (k === 1 ? '' : '-' + k) + '.wav';
+    try { fs.writeFileSync(path.join(CLIPS_DIR, nm), '', { flag: 'wx' }); file = nm; dst = path.join(CLIPS_DIR, nm); }
+    catch (e) { if (!e || e.code !== 'EEXIST') throw e; }
+  }
+  if (!file) return { error: 'could not find a free file name' };
+  // synchronous snapshot of the provenance + copy BEFORE any await: another request may swap the bench source meanwhile
+  const snap = bench ? { kind: bench.kind, meta: bench.meta || {} } : null;
+  try { fs.copyFileSync(f, dst); } catch (e) { try { fs.unlinkSync(dst); } catch (_) {} return { error: 'could not save the clip (' + ((e && (e.code || e.message)) || 'error') + ')' }; }
+  const ours = !!snap && (snap.kind !== 'file' || (snap.meta.library === true && typeof snap.meta.origin === 'string' && await isPhoenixMarked(snap.meta.origin)));
+  let marked = null;
+  if (ours) {
+    const marking = require('./marking');
+    try { marked = marking.flagOf(await marking.markOutput(dst, 'audio')); } catch (_) { marked = marking.flagOf(null); }
+    try { require('./records').appendRecord({ kind: 'audio', path: dst, workflow: 'sfx', prompt: null, seed: null, parent: (snap.meta.library === true && typeof snap.meta.origin === 'string') ? snap.meta.origin : null, category: 'sfx', marked }); } catch (_) { /* a failing record never fails a clip */ }
+  }
+  return { ok: true, file, url: '/sfx-clip/' + encodeURIComponent(file), dir: CLIPS_DIR, marked };
 }
 
 // Exit 2: a character. Reusable, shows up in the Voice tab afterwards.
@@ -484,7 +522,7 @@ function clipLabel(file) {
 function listClips(limit) {
   try {
     const all = fs.readdirSync(CLIPS_DIR)
-      .filter(f => f.endsWith('.wav') && !f.endsWith('_raw.wav'))
+      .filter(f => !f.startsWith('.') && f.endsWith('.wav') && !f.endsWith('_raw.wav'))
       .map(f => {
         const st = fs.statSync(path.join(CLIPS_DIR, f));
         return { file: f, url: '/sfx-clip/' + encodeURIComponent(f), bytes: st.size, mtime: st.mtimeMs, label: clipLabel(f) };
@@ -529,7 +567,7 @@ async function state() {
 
 module.exports = {
   state, castStart, sfxStart, jobStatus,
-  adopt, adoptLibrary, clearBench, loadFile, render, benchView, readBenchAudio, readTake,
+  adopt, adoptLibrary, clearBench, loadFile, render, benchView, readBenchAudio, readTake, discardTake,
   saveClip, saveCharacter, listClips, clipLabel, readClip, openFolder,
   BENCH_DIR, CLIPS_DIR, TAKES_DIR,
 };

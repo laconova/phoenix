@@ -440,6 +440,9 @@ function create(opts) {
     if (p === '/seat-probe' || p === '/seat-bench') return 'testing a model seat';
     if (p === '/remesh-balance') return 'the Meshy balance';
     if ((p === '/palette' && method !== 'GET' && method !== 'HEAD') || p === '/palette/draft' || p === '/palette/reset') return 'the style palette';   // LC2i: shares the workflow-parameter store; /draft runs the orchestrator seat
+    if (p.startsWith('/marking/') && p !== '/marking/status' && p !== '/marking/check' && p !== '/marking/mark-again') return 'content marking';   // r5: every other /marking/ route (install, cancel, uninstall, clear-lock, future ones) is laptop-only
+    if (p === '/brushes/previews' || p === '/characters/previews') return 'rendering previews';   // sweep s2 S6: the same background Blender spawn, method-independent
+    if (p === '/materials/previews') return 'rendering material previews';   // v1.10.2 B: starts a background Blender on the laptop
     if (p === '/voice-refs-open' || p === '/voice-open' || p === '/sfx-open') return 'opening folders on the laptop';   // LC2i: runs Explorer on the laptop
     if (p.startsWith('/remote/api/') && p !== '/remote/api/me') return 'Remote access settings';
     return null;

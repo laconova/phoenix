@@ -163,6 +163,7 @@
         if (name === 'storyboards' && typeof storyboardsTab !== 'undefined') storyboardsTab.load(libStoryboardsBody);   // V1b-1 boards tab: loaded when opened, no polling
         if (name === 'levels') levelsTab.load(libLevelsBody);
         if (name === 'characters') { try { fetch('/characters/previews', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(function () {}); } catch (_) {} }   // R5a: opening the section (re)starts the preview export queue
+        if (name === 'materials') { try { fetch('/materials/previews', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(function () { if (typeof loadMaterials === 'function') loadMaterials(); }, function () { if (typeof loadMaterials === 'function') loadMaterials(); }); } catch (_) { if (typeof loadMaterials === 'function') loadMaterials(); } }   // v1.10.2 B: opening the section queues the material previews (nothing to press)
         if (name === 'characters' && typeof libraryPage !== 'undefined' && libraryPage) libraryPage.loadCharacters(libCharactersBody);   // v1.10.1 R4: the saved characters, loaded when opened, no polling
       }
       // M1.1: Story's "Change in Workflows" lands here: Library > Tools > Workflows, the group bar of the stage scrolled into view

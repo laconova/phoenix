@@ -271,6 +271,7 @@
     #cp-dialog { max-width: 420px; border: 1px solid var(--outline); border-radius: 10px; padding: 16px; background: var(--panel); color: inherit; }
     #cp-dialog .cp-choice { display: block; width: 100%; text-align: left; margin: 8px 0 2px; padding: 8px 10px; }
     #cp-dialog .cp-hint { display: block; font-size: 11px; opacity: .75; margin: 0 2px 6px; }
+    #cp-dialog .cp-choice[hidden], #cp-dialog .cp-hint[hidden] { display: none; }
 
     #messages {
       flex: 1;
@@ -851,6 +852,10 @@
     .lib-audio-item { padding:6px 12px; font-size:var(--fs-11); color:var(--text); }
     .lib-audio-item .lib-audio-meta { color:var(--muted); font-size:var(--fs-11); margin-bottom:3px; }
     .lib-audio-item audio { width:100%; height:28px; display:block; }
+    .mk-badge { display:inline-block; font-size:var(--fs-11); line-height:1.4; padding:0 var(--g-8); border:1px solid var(--bad); border-radius:var(--g-8); color:var(--bad); }   /* M3b: an output without its AI marking */
+    .lib-audio-item .mk-badge, .lib-audio-item .lib-mk-status { margin-top:3px; margin-right:var(--g-8); }
+    .lib-mk-status { font-size:var(--fs-11); color:var(--muted); }
+    .mk-check-out div { color:var(--text); }
     .lib-tab-btn { padding:6px 9px; border:none; background:transparent; color:var(--muted); font-size:11px; font-weight:600; cursor:pointer; border-bottom:2px solid transparent; transition:color 0.15s, border-color 0.15s; }
     .lib-tab-btn:hover { color:var(--text); }
     .lib-tab-btn.active { color:var(--text); border-bottom-color:var(--accent); }
@@ -965,7 +970,7 @@
     .img-tile-missing { display:flex; align-items:center; justify-content:center; height:100%; font-size:11px; font-style:italic; color:#eee; }
     .img-tile-tag { position:absolute; top:3px; left:3px; font-size:9px; font-weight:700; background:var(--accent); color:#fff; border-radius:3px; padding:0 4px; }
     /* <lt-fixes> action row sits under the image, always visible */
-    .img-tile-actions { display:flex; gap:4px; justify-content:center; padding:3px; border-top:1px solid var(--border-soft); }
+    .img-tile-actions { display:flex; flex-wrap:wrap; gap:4px; justify-content:center; padding:3px; border-top:1px solid var(--border-soft); }
     .img-tile-btn { display:inline-flex; align-items:center; justify-content:center; min-width:24px; height:24px; font-size:10px; font-weight:700; padding:0 6px; border:none; border-radius:3px; background:var(--accent); color:#fff; cursor:pointer; text-decoration:none; }
     .img-tile-status { display:block; min-height:16px; font-size:var(--fs-11); color:var(--muted); text-align:center; }
     .img-tile-btn svg { width:14px; height:14px; display:block; }
@@ -1037,6 +1042,7 @@
     .wfw-pill-bad { color: var(--bad); }
     .wfw-envrow, .wfw-compare { display: flex; flex-wrap: wrap; align-items: center; gap: var(--g-8); margin-top: var(--g-8); }
     .wfw-err { color: var(--bad); }
+    .lib-inline[hidden] { display: none; }
     .lib-inline { display: flex; flex-wrap: wrap; align-items: center; gap: var(--g-8); margin: var(--g-4) var(--g-8); padding: var(--g-8) var(--g-12); background: var(--raised); border: 1px solid var(--line); border-radius: var(--r-8); color: var(--text); }
     .lib-inline-label, .lib-inline-text { font-size: var(--fs-12); }
     .lib-inline-text { flex: 1 1 auto; min-width: 0; }
@@ -1123,6 +1129,11 @@
     .lib-tile-name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; line-height: 1.35; min-height: calc(2 * 1.35em); }
     .lib-tile-meta, .lib-tile-ph { color: var(--muted); font-size: var(--fs-12); }
     .lib-tile-actions { display: flex; flex-wrap: wrap; gap: var(--g-4); }
+    .lib-tile[data-kind="material"] .lib-tile-poster img { cursor: zoom-in; }
+    .lib-tile[data-kind="material"] [data-hint="material-preview"] { min-height: 1.4em; }
+    .mat-view { position: fixed; inset: 0; z-index: 300; display: flex; overflow: auto; background: var(--inverse-bg); color: var(--inverse-text); }
+    .mat-view-img { width: auto; height: auto; max-width: none; margin: auto; flex: 0 0 auto; }
+    .mat-view > .btn { position: fixed; top: var(--g-12); right: var(--g-12); z-index: 1; }
     .lib-ctx-menu { position: absolute; top: var(--g-8); right: var(--g-8); z-index: 10; padding: var(--g-4); background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-8); }
 
       #lib-preview-mv { width:100%; height:360px; }

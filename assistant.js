@@ -130,7 +130,7 @@ Use \\n (escaped) for newlines inside JSON string values. Do NOT wrap in code fe
 TOOLS:
 - generate_image  runs the image generation stage; the system decides whether to continue automatically. INPUT: {"description": "...", "category": "${CATEGORY_ENUM}"}  Optional: {"prompt":"<exact positive>","negative":"<exact negative>"} to bypass the metaprompter and use an exact prompt.
 - generate_from_refs  Generate an image from 1–2 reference images (who/where/what) plus an instruction (Flux Klein takes 2, Z-Image Turbo 1). INPUT: {"refs": ["output/item/a.png"], "prompt": "the instruction, sent literally"}  Optional: {"width": 1344, "height": 768, "denoise": 0.6 (Z-Image only), "seed": n, "category": "name"}. Refs are relative paths inside output/ or staging/.
-- image_to_3d     runs the 3D mesh stage from the last generated image (or a given one); the system decides whether to continue automatically. INPUT: {} or {"image": "path", "description": "..."}  Optional: {"target_face_num": <n>} to regenerate the mesh at a specific face count (e.g. 7500).
+- image_to_3d     runs the 3D mesh stage from the last generated image (or a given one); the system decides whether to continue automatically. INPUT: {} or {"image": "path", "description": "..."}  Optional: {"target_face_num": <n>} to regenerate the mesh at a specific face count (e.g. 7500). Optional {"engine": "meshy", "options": {...}} only PROPOSES the paid Meshy cloud engine (spends credits): it never sends anything - it answers with the estimate and the user confirms in Phoenix (Create > Mesh > Meshy, or the Library image's "Meshy → 3D"). Without "engine" (or "trellis") the local, free Trellis engine runs.
 - generate_prop   full pipeline image→3D in ONE shot, STAGES the result (GLB on disk). Does NOT import into the scene. REJECTED while any approval gate is enabled in Settings — use generate_image then. INPUT: {"description": "...", "category": "${CATEGORY_ENUM}"}
 - blender_run     runs Python in Blender. INPUT: {"code": "python as single string, \\n for newlines"}
 - unreal_run      runs Python in a RUNNING Unreal Editor (separate app from Blender — this does NOT touch the Blender scene). Use for Unreal-side work: querying assets, spawning/inspecting actors, taking a viewport screenshot. INPUT: {"code": "python as single string, \\n for newlines"}. NOTE: Unreal writes screenshots at the END of the frame, so take the shot in one call and collect the file in the NEXT one — checking os.path.exists() in the same call always reports False.
@@ -380,9 +380,11 @@ function listBrushesData() {
   } catch { return []; }
 }
 
-function listMaterialsData() {
-  const PY      = path.join(__dirname, 'brushes', 'phoenix_brushes.py');
-  const PAL_DIR = path.join(__dirname, 'brushes', 'palette_materials');
+function listMaterialsData(opts) {
+  const strict = !!(opts && opts.strict);   // strict (cache cleanup): a read error other than "not there" throws instead of an empty list
+  const BR_DIR  = process.env.PHOENIX_BRUSHES_DIR || path.join(__dirname, 'brushes');   // v1.10.2: read at call time (suites point it at a temp dir)
+  const PY      = path.join(BR_DIR, 'phoenix_brushes.py');
+  const PAL_DIR = path.join(BR_DIR, 'palette_materials');
   const out = [];
 
   // Solid presets: _PHOENIX_PALETTE lambdas. Scoped to the dict body so the
@@ -392,25 +394,34 @@ function listMaterialsData() {
     const open  = src.indexOf('_PHOENIX_PALETTE = {');
     const close = open >= 0 ? src.indexOf('\n}', open) : -1;
     const body  = (open >= 0 && close >= 0) ? src.slice(open, close) : '';
-    const re = /"([^"]+)"\s*:\s*lambda[^:]*:\s*_make_\w+\(([^\n]*)/g;
+    const re = /"([^"]+)"\s*:\s*lambda[^:]*:\s*(_make_\w+\(([^\n]*))/g;
+    // r4: the preview key covers the WHOLE entry text and the helper functions the entries call (_make_pbr, _make_emission: everything BEFORE the dict).
+    // r4b: NOT the brush add_* functions save_brush.js appends after the dict — a brush save must not re-render every preset preview.
+    const helper = (open >= 0 && close >= 0) ? crypto.createHash('sha1').update(src.slice(0, open)).digest('hex').slice(0, 16) : null;
+    const ms = [];
     let m;
-    while ((m = re.exec(body)) !== null) {
-      const tuple = m[2].match(/\(([^)]*)\)/);
+    while ((m = re.exec(body)) !== null) ms.push({ name: m[1], start: m.index + m[0].indexOf(m[2]), at: m.index });
+    for (let i = 0; i < ms.length; i++) {
+      const end = i + 1 < ms.length ? ms[i + 1].at : body.length;
+      const def = body.slice(ms[i].start, end).trim();
+      const tuple = def.slice(def.indexOf('(') + 1).match(/\(([^)]*)\)/);
       let color = null;
       if (tuple) {
         const nums = tuple[1].split(',').map(s => parseFloat(s.trim())).filter(n => Number.isFinite(n));
         if (nums.length >= 3) color = [nums[0], nums[1], nums[2]];
       }
-      out.push({ name: m[1], color });
+      const e = { name: ms[i].name, color, kind: 'preset', def };
+      if (helper) e.helper = helper;
+      out.push(e);
     }
-  } catch (_) {}
+  } catch (e) { if (strict && !(e && e.code === 'ENOENT')) throw e; }
 
   // Procedural materials live as per-material .blend files, not as dict entries.
   try {
     for (const f of fs.readdirSync(PAL_DIR)) {
-      if (f.endsWith('.blend')) out.push({ name: f.slice(0, -6), color: null });
+      if (f.endsWith('.blend')) out.push({ name: f.slice(0, -6), color: null, kind: 'blend' });
     }
-  } catch (_) {}
+  } catch (e) { if (strict && !(e && e.code === 'ENOENT')) throw e; }
 
   return out;
 }
@@ -758,7 +769,8 @@ async function toolGenerateProp(input, state, cfg) {
 }
 
 async function toolGenerateImage(input, state, cfg, opts = {}) {
-  const { description, category } = input;
+  let { description } = input;
+  const { category } = input;
   const hasLiteral = !!(input.prompt && String(input.prompt).trim());
   const gates = (cfg && cfg.gates) || {};
 
@@ -790,6 +802,14 @@ async function toolGenerateImage(input, state, cfg, opts = {}) {
 
   // ── Image path (literal prompt, or prompt gate off) ──
   if (!description && !hasLiteral) return 'ERROR: Describe what you want to make first, then try again.';
+  // S1 (v1.10.2 sweep s2): a literal prompt with no description (fresh install) would reach phoenix.js with an empty --desc.
+  // Derive a one-line description (<= 60 chars, word boundary) from the label / prompt. An existing description is never changed (F8).
+  if (!(typeof description === 'string' && description.trim()) && hasLiteral) {
+    const srcText = (typeof input.label === 'string' && input.label.trim()) ? input.label : String(input.prompt);
+    let d = srcText.replace(/\s+/g, ' ').trim();
+    if (d.length > 60) { const cut = d.lastIndexOf(' ', 60); d = (cut > 0 ? d.slice(0, cut) : d.slice(0, 60)).trim(); }
+    description = d;
+  }
 
   const ctx = {
     stage:     'prompt',
@@ -822,7 +842,12 @@ async function toolGenerateImage(input, state, cfg, opts = {}) {
 
   // ── Background path (server / web UI) ────────────────────────────────────────
   if (opts.background) {
-    const result = jobs.start({ kind: 'image', label: description || 'image' }, async (id) => {
+    // F8 (v1.10.2): the job label + start message name the typed prompt when the caller sends `label` (Approve);
+    // ctx.desc / category / file names stay on `description`.
+    const shown = (typeof input.label === 'string' && input.label.trim())
+      ? (() => { const l = input.label.trim().replace(/\s*[\r\n]+\s*/g, ' '); return l.length > 80 ? l.slice(0, 80) + '…' : l; })()
+      : description;
+    const result = jobs.start({ kind: 'image', label: shown || 'image', tool: 'generate_image' }, async (id) => {
       const r = await pipeline.runImageStage(ctx);
       if (!r.ok) throw new Error(r.error);
 
@@ -875,7 +900,7 @@ async function toolGenerateImage(input, state, cfg, opts = {}) {
     });
 
     if (!result.started) return result.reason;
-    return '🚀 Started background generation (job #' + result.id + ') for "' + description + '". I will keep working — the image (and staged mesh) appear in their tabs when ready; you can send Blender commands meanwhile.';
+    return '🚀 Started background generation (job #' + result.id + ') for "' + shown + '". I will keep working — the image (and staged mesh) appear in their tabs when ready; you can send Blender commands meanwhile.';
   }
 
   // ── Synchronous path (CLI) ────────────────────────────────────────────────────
@@ -906,6 +931,15 @@ async function toolGenerateImage(input, state, cfg, opts = {}) {
 }
 
 async function toolImageTo3d(input, state, cfg, opts = {}) {
+  // v1.10.2 C: engine 'meshy' is a paid cloud run. A tool call can only PROPOSE it — whatever else the input / opts say (confirmed, uiConfirmed, uiButton, ...).
+  // The one function that sends is meshyImageTo3d(), reached only from POST /action after every server check (money rule: a gate in code, not in the prompt).
+  const engine = (input && typeof input === 'object' && Object.prototype.hasOwnProperty.call(input, 'engine')) ? input.engine : undefined;
+  if (engine === 'meshy') {
+    const est = require('./providers/meshy').estimateImageTo3d(input.options);
+    if (!est.ok) return 'ERROR: ' + est.error + ' — nothing was sent.';
+    return 'NEEDS_CONFIRM: a Meshy run spends credits and needs your confirm in Phoenix — open Create ▸ Mesh ▸ Meshy (or the Library image\'s "Meshy → 3D"). Estimate: ' + est.line + '. Nothing was sent.';
+  }
+  if (engine !== undefined && engine !== null && engine !== 'trellis') return 'ERROR: unknown engine';
   const image       = input.image || state.lastImage;
   const description = input.description || state.lastImageDesc || 'asset';
   const category    = input.category || state.lastImageCategory;
@@ -1105,13 +1139,16 @@ async function toolUseBrush(input, _state, _cfg) {
 async function toolApplyMaterial(input) {
   const name = input && input.name;
   if (!name) return 'ERROR: name required';
-  const pyFwd = path.join(__dirname, 'brushes', 'phoenix_brushes.py').replace(/\\/g, '/');
+  // S3: resolve through the runtime resolver _mat() (palette_materials/*.blend too); the brushes dir follows PHOENIX_BRUSHES_DIR (read per call)
+  const BR = process.env.PHOENIX_BRUSHES_DIR || path.join(__dirname, 'brushes');
+  const pyFwd = path.join(BR, 'phoenix_brushes.py').replace(/\\/g, '/');
+  const libFwd = path.join(BR, 'lib').replace(/\\/g, '/');
   const code = [
     'import bpy',
-    "exec(open(r'" + pyFwd + "').read())",
+    "exec(open(" + JSON.stringify(pyFwd) + ").read())",
+    "_LIB_DIR = " + JSON.stringify(libFwd),
     '_n = ' + JSON.stringify(name),
-    '_m = bpy.data.materials.get(_n)',
-    "if _m is None and _n in _PHOENIX_PALETTE: _m = _PHOENIX_PALETTE[_n](_n)",
+    '_m = _mat(_n)',
     "_sel = [o for o in bpy.context.selected_objects if o.type == 'MESH']",
     "if _m is None:\n    print('ERROR: material not found: ' + _n)",
     "elif not _sel:\n    print('ERROR: select a mesh object in Blender first')",
@@ -1382,6 +1419,112 @@ async function toolRemeshAsset(input, _state, cfg, opts) {
   }
 }
 
+// ─── Meshy image → 3D (v1.10.2 C) — paid cloud, started ONLY by the UI dialog's confirmed request ───────────────────────
+// The tool `image_to_3d {engine:'meshy'}` never sends (it answers NEEDS_CONFIRM). meshyImageTo3d() is the ONE function that does, and it refuses unless
+// the caller (POST /action, after every server check) passes opts.uiConfirmed === true. One job at a time (own flag, set before the first await): NOT jobs.js
+// (that is the GPU generation slot), NOT the Blender lock. Never a second create, never an automatic retry; a started task is never DELETEd.
+const meshyI2dEvents = new (require('events').EventEmitter)();   // 'progress' {pct,status,image} · 'done' {ok,text,file?,credits?,charged?}
+let meshyI2dInFlight = false;
+let meshyI2dJob = null;   // { controller, pct, status, image, taskId } — never the key
+function meshyI2dBusy() { return meshyI2dInFlight; }
+const meshyI2dCancellable = (j) => !!j && (!j.status || j.status === 'STARTING' || j.status === 'PENDING');
+function meshyI2dStatus() {
+  const j = meshyI2dJob;
+  if (!meshyI2dInFlight || !j) return { running: false };
+  return { running: true, pct: j.pct, status: scrubMeshy(j.status), image: scrubMeshy(j.image), cancellable: meshyI2dCancellable(j) };
+}
+function meshyI2dCancel() {
+  const j = meshyI2dJob;
+  if (!meshyI2dInFlight || !j) return { ok: false, text: 'No Meshy image → 3D is running.' };
+  if (!meshyI2dCancellable(j)) return { ok: false, text: 'Meshy cannot stop a task that already started — it finishes and is charged; Phoenix keeps waiting and saves the result.' };
+  try { j.controller.abort(); } catch (_) { /* gone */ }
+  return { ok: true, text: 'Cancelling — Phoenix asks Meshy for the task state and deletes the task only if Meshy has not started it (then nothing is charged); a started task finishes and is charged.' };
+}
+// every string that leaves the server about a Meshy run goes through this: the key and data URIs are dropped
+function scrubMeshy(text) {
+  let s = String(text == null ? '' : text);
+  try { const k = require('./providers/secrets').getKey('meshy'); if (k) s = s.split(k).join('[key]'); } catch (_) { /* no key store */ }
+  return s.replace(/\bdata:[a-z0-9.+-]+\/[^"'\s]*/gi, '[data]').replace(/base64,[A-Za-z0-9+/=]*/gi, '[data]');
+}
+// req = { image:<abs path>, options:<normalized>, category, state? }  ->  { ok, text, file?, abs?, name?, category?, credits?, taskId?, charged? }
+async function meshyImageTo3d(req, cfg, opts) {
+  const meshy = require('./providers/meshy');
+  const sendText = (ok, text, extra) => Object.assign({ ok, text: scrubMeshy(text) }, extra || {});
+  if (!opts || opts.uiConfirmed !== true) return sendText(false, 'REJECTED: a Meshy run spends credits and starts only from the confirmed dialog in Phoenix — nothing was sent.', { rejected: true });
+  if (meshyI2dInFlight) return sendText(false, 'BUSY: a Meshy image → 3D is already running', { busy: true });
+  meshyI2dInFlight = true;   // before the first await: two starts can never both pass
+  const job = { controller: new AbortController(), pct: 0, status: 'STARTING', image: '', taskId: null };
+  meshyI2dJob = job;
+  let payload = null;
+  const emit = (ev, p) => { try { meshyI2dEvents.emit(ev, p); } catch (_) { /* a listener must never break the tool */ } };
+  try {
+    req = (req && typeof req === 'object') ? req : {};
+    const image = typeof req.image === 'string' ? req.image : '';
+    job.image = image ? scrubMeshy(path.basename(image)) : '';
+    const norm = meshy.normalizeImageTo3dOptions(req.options);
+    if (!image || !norm.ok || !require('util').isDeepStrictEqual(norm.options, req.options)) return (payload = sendText(false, 'ERROR: the image or the options are not valid — nothing was sent.'));
+    const options = norm.options;
+    const category = (typeof req.category === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(req.category)) ? req.category : 'item';
+    const key = require('./providers/secrets').getKey('meshy');
+    if (!key) return (payload = sendText(false, 'ERROR: no Meshy API key — add it in Settings → Cloud & keys — nothing was sent.'));
+    const mc = (cfg && cfg.meshyImageTo3d && typeof cfg.meshyImageTo3d === 'object') ? cfg.meshyImageTo3d : {};   // test seams, config file only
+    const base = cfg && cfg.remesh && cfg.remesh.meshyBase;
+    emit('progress', { pct: 0, status: 'STARTING', image: job.image });
+    const b0 = await meshy.balance({ key, baseUrl: base, timeoutMs: mc.requestTimeoutMs });
+    const balanceBefore = b0.ok ? b0.balance : null;
+    const r = await meshy.imageTo3d(image, {
+      options, key, baseUrl: base, signal: job.controller.signal,
+      pollMs: mc.pollMs, maxPollMs: mc.maxPollMs, timeoutMs: mc.timeoutMs, createTimeoutMs: mc.createTimeoutMs, requestTimeoutMs: mc.requestTimeoutMs,
+      maxDownloadBytes: mc.maxDownloadBytes, downloadStallMs: mc.downloadStallMs, downloadTimeoutMs: mc.downloadTimeoutMs,
+      onCreated: (id) => { job.taskId = id; if (opts && typeof opts.onCreated === 'function') { try { opts.onCreated(id); } catch (_) { /* a callback must never break the run */ } } },
+      onProgress: (p) => {
+        job.pct = Math.max(0, Math.min(100, Math.round(Number(p && p.pct) || 0))); job.status = (['PENDING', 'IN_PROGRESS', 'SUCCEEDED', 'FAILED', 'CANCELED'].includes(p && p.status) ? p.status : ((p && p.status) ? 'UNKNOWN' : '')) || job.status;
+        emit('progress', { pct: job.pct, status: job.status, image: job.image });
+      },
+    });
+    if (!r.ok) return (payload = sendText(false, r.error, { charged: r.charged || 'maybe', taskId: r.taskId || null, code: r.code }));
+    // the result is paid: write it to staging at once (never overwriting)
+    const stem = scrubMeshy(path.basename(image, path.extname(image))) || 'mesh';
+    const tag = options.remesh ? '_meshy_' + (options.topology === 'triangle' ? 'tri' : 'quad') + remeshTag(options.targetPolycount) : '_meshy';
+    const dir = path.join(STAGING_BASE, category);
+    let outName = stem + tag + '.glb';
+    const paidKept = (why) => sendText(false, 'ERROR: ' + why + ' — the task is paid; its result stays on the Meshy dashboard (Tasks) for 3 days (task ' + r.taskId + ').', { charged: 'yes', taskId: r.taskId });
+    try { fs.mkdirSync(dir, { recursive: true }); } catch (_) { /* the containment check below says what is wrong */ }
+    try {
+      const realBase = fs.realpathSync(STAGING_BASE), realDir = fs.realpathSync(dir);
+      const rel = path.relative(realBase, realDir);
+      if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) return (payload = paidKept('the staging folder "' + category + '" points outside staging, so nothing was written'));
+    } catch (e) { return (payload = paidKept('the staging folder could not be checked (' + ((e && e.code) || 'error') + '), so nothing was written')); }
+    for (let n = 2; ; n++) {
+      try { fs.writeFileSync(path.join(dir, outName), r.glb, { flag: 'wx' }); break; }
+      catch (e) {
+        if (e && e.code === 'EEXIST' && n < 1000) { outName = stem + tag + '_' + n + '.glb'; continue; }
+        return (payload = sendText(false, 'ERROR: could not write ' + outName + ': ' + ((e && e.message) || e) + ' — the task is paid; its result stays on the Meshy dashboard (Tasks) for 3 days (task ' + r.taskId + ').', { charged: 'yes', taskId: r.taskId }));
+      }
+    }
+    const abs = path.join(dir, outName);
+    const b1 = await meshy.balance({ key, baseUrl: base, timeoutMs: mc.requestTimeoutMs });
+    const balanceAfter = b1.ok ? b1.balance : null;
+    try {
+      require('./records').appendRecord({ kind: 'mesh', path: abs, workflow: 'meshy_image_to_3d', parent: scrubMeshy(image), category, engine: 'meshy', model: options.model, options,
+        credits: r.credits, taskId: r.taskId, balanceBefore, balanceAfter });
+    } catch (_) { /* a failing record never fails the run */ }
+    if (req.state && typeof req.state === 'object') {
+      if (!Array.isArray(req.state.staged)) req.state.staged = [];
+      if (!req.state.staged.includes(outName)) req.state.staged.push(outName);
+    }
+    const text = 'Meshy made ' + outName + ' from ' + path.basename(image) + ' (' + options.model + ', ' + (r.credits === null ? '?' : r.credits) + ' credits, ' + Math.round(r.ms / 1000) + ' s).' +
+      (balanceAfter !== null ? ' Balance: ' + balanceAfter + ' credits.' : '');
+    return (payload = sendText(true, text, { file: category + '/' + outName, abs, name: outName, category, credits: r.credits, taskId: r.taskId, charged: 'yes' }));
+  } catch (e) {
+    return (payload = sendText(false, 'ERROR: ' + ((e && e.message) || e), { charged: job.taskId ? 'yes' : 'maybe', taskId: job.taskId }));
+  } finally {
+    meshyI2dInFlight = false;
+    meshyI2dJob = null;
+    if (payload) emit('done', { ok: payload.ok, text: payload.text, file: payload.file, credits: payload.credits, charged: payload.charged, taskId: payload.taskId });
+  }
+}
+
 // ─── make_video (v1.10 V3) — fal.ai Kling 3 Pro image-to-video, paid cloud, opt-in ───────────────────────────────────────
 // Same safety shape as remesh_asset: opt-in (Settings → Cloud & keys), key, default-deny, ONE job at a time, the submission INTENT is on disk before
 // the request leaves (fail closed), the request id is recorded on submit and removed only after the mp4 is on disk, an unresolved intent holds 15 min,
@@ -1540,13 +1683,16 @@ async function makeVideo(job, cfg, opts) {
     }
     const w = writeVideoFile(r.mp4, job.shots[0].prompt);
     if (!w.ok) return (ended = no('ERROR: could not write the clip: ' + w.error + ' — the video itself finished and is already paid; fix this and press Make video again (no second charge).' + warn() + overrideNote));
+    // Art. 50(2): mark the finished clip (watermark + C2PA) before it is recorded; a failing mark keeps the file (Q5)
+    const marking = require('./marking');
+    let marked; try { marked = marking.flagOf(await marking.markOutput(w.abs, 'video')); } catch (_) { marked = marking.flagOf(null); }
     videoStore.delTask(recKey);   // only now - the mp4 is on disk
     const rel = videoRel(w.abs);
     try {
-      require('./records').appendRecord({ kind: 'video', path: w.abs, workflow: 'fal_kling3_pro_i2v', prompt: built.prompts.join(' | '), seed: null, parent: path.resolve(__dirname, job.shots[0].keyframe), category: 'storyboard' });
+      require('./records').appendRecord({ kind: 'video', path: w.abs, workflow: 'fal_kling3_pro_i2v', prompt: built.prompts.join(' | '), seed: null, parent: path.resolve(__dirname, job.shots[0].keyframe), category: 'storyboard', marked });
     } catch (_) { /* a failing record must never fail a generation */ }
     const url = (rel === w.abs) ? null : '/file?p=' + encodeURIComponent(rel);
-    return (ended = { ok: true, path: rel, abs: w.abs, url, seconds: est.seconds, estUsd: est.usd, requestId: task.requestId, line, note: overrideNote.trim() });
+    return (ended = { ok: true, path: rel, abs: w.abs, url, seconds: est.seconds, estUsd: est.usd, requestId: task.requestId, line, note: overrideNote.trim(), marked });
   } catch (e) {
     return (ended = no('ERROR: ' + ((e && e.message) || e)));
   } finally {
@@ -3650,4 +3796,4 @@ async function onboardingStatus(cfg, deps) {
   return { completed, node, comfyui, claudeCli, codexCli, keys, brain, seats, lmstudio, blender };
 }
 
-module.exports = { savedRendersFrom, consumeRefTile, parseRefTile, applyRefTile, seatContext, estTokens, _clearSeatContextCache, remeshEvents, remeshBusy, remeshStatus, makeVideo, videoGate, scrubFalKey, videoEvents, videoBusy, videoStatus, videoCancel, _videoStore: videoStore, assetFaces, _clearMaybeCharged: () => { remeshStore.clear(); }, _remeshStore: remeshStore, _setStagingBase, MCP_FORCE_CHECKPOINT, blenderRunWith, runTurn, toolStepLine, persistTurn, runOneTool, toolResultFailed, runConfig, verdictOf, callClaude, _callOrchestrator: callClaude, stepTimeoutMs, callBlender, loadConfig, saveConfig, ensureConfig, loadHistory, saveHistory, loadState, saveState, loadSceneCache, saveSceneCache, listStagedFiles, listBrushesData, listMaterialsData, loadLibraryLabels, TOOLS, SYSTEM_PROMPT, buildSystemPrompt, tsTailDebugLog, runTroubleshootTurn, parseToolCallStrict, TOOL_RESULT_NUDGE, draftPaletteCategory, inferWorkflowMap, claudeCliCheck, onboardingStatus, listLmStudioModels };
+module.exports = { meshyI2dEvents, meshyI2dBusy, meshyI2dStatus, meshyI2dCancel, meshyImageTo3d, scrubMeshy, savedRendersFrom, consumeRefTile, parseRefTile, applyRefTile, seatContext, estTokens, _clearSeatContextCache, remeshEvents, remeshBusy, remeshStatus, makeVideo, videoGate, scrubFalKey, videoEvents, videoBusy, videoStatus, videoCancel, _videoStore: videoStore, assetFaces, _clearMaybeCharged: () => { remeshStore.clear(); }, _remeshStore: remeshStore, _setStagingBase, MCP_FORCE_CHECKPOINT, blenderRunWith, runTurn, toolStepLine, persistTurn, runOneTool, toolResultFailed, runConfig, verdictOf, callClaude, _callOrchestrator: callClaude, stepTimeoutMs, callBlender, loadConfig, saveConfig, ensureConfig, loadHistory, saveHistory, loadState, saveState, loadSceneCache, saveSceneCache, listStagedFiles, listBrushesData, listMaterialsData, loadLibraryLabels, TOOLS, SYSTEM_PROMPT, buildSystemPrompt, tsTailDebugLog, runTroubleshootTurn, parseToolCallStrict, TOOL_RESULT_NUDGE, draftPaletteCategory, inferWorkflowMap, claudeCliCheck, onboardingStatus, listLmStudioModels };

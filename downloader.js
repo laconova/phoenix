@@ -41,6 +41,8 @@ const { pipeline: streamPipeline } = require('stream/promises');
 const { Readable } = require('stream');
 
 const i2i   = require('./i2i.js');   // baseForInstance — reused, never reimplemented
+const markManifest = require('./marking/manifest.js');   // M2b: the mark-engine entry's pure helpers (pins id, marker body, roots)
+const { venvPython } = require('./voice-dispatcher.js');   // M2b: platform-aware venv python path (same helper the engines use)
 
 // Fast + explicit: a configured-but-dead endpoint must fail in seconds, not hang on the OS's own
 // TCP timeout (a stale hardcoded rig IP was this failure mode's original trigger — this spec exists
@@ -123,10 +125,12 @@ function validateInstall(entry) {
   }
 
   const target = install.target || 'comfyui';
-  if (target !== 'comfyui' && target !== 'voice-engine') {
-    errors.push(`install.target must be "comfyui" or "voice-engine" (got "${target}")`);
+  if (target !== 'comfyui' && target !== 'voice-engine' && target !== 'mark-engine') {
+    errors.push(`install.target must be "comfyui" or "voice-engine" or "mark-engine" (got "${target}")`);
     return { ok: false, errors };   // unknown shape — nothing below is meaningful to check against it
   }
+
+  if (target === 'mark-engine') { const me = errors.concat(validateMarkEngine(install.engine)); return { ok: me.length === 0, errors: me }; }
 
   if (target === 'voice-engine') {
     const engine = install.engine;
@@ -201,6 +205,34 @@ function validateInstall(entry) {
   return { ok: errors.length === 0, errors };
 }
 
+// M2b — the mark-engine shape (install.target "mark-engine"): venv + torch family + pinned pips + a pinned git checkout, all under ONE root.
+const SAFE_SEG = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+function validateMarkEngine(engine) {
+  const errors = [];
+  if (!engine || typeof engine !== 'object') return ['install.engine is required for target:"mark-engine"'];
+  const nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;
+  if (!nonEmpty(engine.id)) errors.push('engine.id is required');
+  if (!nonEmpty(engine.python)) errors.push('engine.python is required');
+  const t = engine.torch;
+  if (!t || typeof t !== 'object') errors.push('engine.torch is required');
+  else {
+    if (!Array.isArray(t.pkgs) || !t.pkgs.length || !t.pkgs.every(nonEmpty)) errors.push('engine.torch.pkgs must be a non-empty list of package specs');
+    const ix = t.index && typeof t.index === 'object' ? t.index : {};
+    for (const k of ['cpu', 'cuda']) if (!(typeof ix[k] === 'string' && /^https:\/\/\S+$/.test(ix[k]))) errors.push(`engine.torch.index.${k} must be an https URL`);
+  }
+  if (!Array.isArray(engine.pins) || !engine.pins.every((p) => typeof p === 'string' && /^[A-Za-z0-9._-]+==[A-Za-z0-9.!+_-]+$/.test(p))) errors.push('engine.pins must be a list of name==version strings');
+  const r = engine.repo;
+  if (!r || typeof r !== 'object') errors.push('engine.repo is required');
+  else {
+    if (!nonEmpty(r.url)) errors.push('engine.repo.url is required');
+    if (!(typeof r.commit === 'string' && /^[0-9a-f]{40}$/.test(r.commit))) errors.push('engine.repo.commit must be a 40-character hex commit');
+    if (!(typeof r.dir === 'string' && SAFE_SEG.test(r.dir))) errors.push('engine.repo.dir must be a single folder name');
+  }
+  const sz = engine.size_gb && typeof engine.size_gb === 'object' ? engine.size_gb : {};
+  for (const k of ['cpu', 'cuda']) if (!(typeof sz[k] === 'number' && Number.isFinite(sz[k]) && sz[k] > 0)) errors.push(`engine.size_gb.${k} must be a positive number`);
+  return errors;
+}
+
 // ── 2. resolveTarget(cfg, entry) → target ─────────────────────────────────────
 // comfyInstall/voiceInstall absent, or this instance missing from it => kind:"manual". NEVER inferred
 // from the base URL (a base can read localhost via an SSH tunnel even for a remote machine) and NEVER a silent
@@ -209,6 +241,7 @@ function validateInstall(entry) {
 // unchanged from Stage 1); voice → the Stage-2a voice-engine shape (engineRoot/venvPath/weightsDir).
 function resolveTarget(cfg, entry) {
   const serviceType = serviceTypeFor(entry);
+  if (serviceType === 'mark') return resolveMarkTarget(cfg, entry);
   if (serviceType === 'voice') return resolveVoiceTarget(cfg, entry);
   return resolveComfyTarget(cfg, entry);
 }
@@ -336,6 +369,23 @@ function resolveVoiceTarget(cfg, entry) {
   return { kind: 'local', base, instance, engineRoot: root, venvPath, weightsDir, ssh: null, reason: null, localInstall: localMode };
 }
 
+// M2b — the mark-engine target. The root is markInstall.root / marking.engine.root, else the default <app dir>/mark-engine (installer only; runtime never
+// defaults). The engine installs on THIS PC only (another machine runs its own mark server), so via is "local" or the target is manual.
+function resolveMarkTarget(cfg, entry) {
+  const manual = (reason, root) => ({ kind: 'manual', base: '', instance: 'mark-engine', engineRoot: root || null, venvPath: null, repoDir: null, cacheDir: null, device: 'cpu', ssh: null, reason });
+  const raw = String(markManifest.configuredRoot(cfg) || markManifest.defaultRoot()).trim();
+  if (!raw || !path.isAbsolute(raw)) return manual('the mark engine install folder must be an absolute path (markInstall.root)');
+  const via = (cfg && cfg.markInstall && cfg.markInstall.via) || 'local';
+  if (via !== 'local') return manual('markInstall.via must be "local" \u2014 the mark engine installs on this PC; another machine runs its own mark server (see README)', raw);
+  const pr = path.parse(raw).root, t = raw.replace(/[\\/]+$/, '');
+  const root = t.length < pr.length ? pr : t;   // keep a filesystem root intact
+  const mcfg = cfg && cfg.marking && cfg.marking.engine && typeof cfg.marking.engine === 'object' ? cfg.marking.engine : {};
+  const device = markManifest.normDevice(entry && entry.device !== undefined ? entry.device : mcfg.device);
+  const eng = (entry && entry.install && entry.install.engine) || {};
+  const repoDirName = (eng.repo && typeof eng.repo.dir === 'string' && SAFE_SEG.test(eng.repo.dir)) ? eng.repo.dir : 'videoseal';
+  return { kind: 'local', base: '', localInstall: true, instance: 'mark-engine', engineRoot: root, venvPath: path.join(root, 'venv'), repoDir: path.join(root, repoDirName), cacheDir: path.join(root, 'cache'), device, ssh: null, reason: null };
+}
+
 // Where a voice engine's git repo (kind:"git+requirements") gets cloned to — the manifest has no
 // explicit "repo destination" field, so this is <engineRoot>/<engine.id>, mirroring how ComfyUI custom
 // nodes land at <customNodesRoot>/<repo-dir-name>: one predictable, collision-free slot per engine id.
@@ -440,6 +490,7 @@ async function fetchWithTimeout(url, ms) {
 // today). Any stage other than "voice" defaults to ComfyUI — Stage 1 only ships image/mesh/i2i
 // entries, so this covers everything reachable today without guessing at an unbuilt voice contract.
 function serviceTypeFor(entry) {
+  if (entry && entry.install && entry.install.target === 'mark-engine') return 'mark';
   return (entry && entry.stage === 'voice') ? 'voice' : 'comfyui';
 }
 function livenessPathFor(serviceType) {
@@ -470,7 +521,7 @@ async function preflightForTarget(cfg, entry, target) {
   // VO1b: a local-install target (local dispatcher mode) has no base by design — no probe, no block.
   if (!target.base && !target.localInstall) {
     const reason = serviceType === 'voice'
-      ? 'voice.api is not set in phoenix-config.json'
+      ? 'No speech server is set — enter its address in Settings → Voice engines → Speech server (CrispASR).'
       : 'target base URL is not set';
     return { ok: false, reason, disk: null, vram: null, diskVerified: false, vramVerified: false, warnings: [], target };
   }
@@ -546,6 +597,11 @@ async function preflightForTarget(cfg, entry, target) {
     models.forEach((m, i) => { if (typeof (m && m.size_gb) === 'number' && isValidModelSource(m)) probes.push({ key: 'model#' + i, test: '-f', path: modelDestPath(target, m) }); });
     const presentModels = probes.length ? resolvePresence(target, probes, true).present : new Set();
     neededGb = models.reduce((sum, m, i) => presentModels.has('model#' + i) ? sum : sum + (typeof (m && m.size_gb) === 'number' ? m.size_gb : 0), 0);
+  } else if (serviceType === 'mark') {
+    // only when the plan has something to fetch (everything present = nothing to download = no disk need)
+    const sz = entry && entry.install && entry.install.engine && entry.install.engine.size_gb;
+    const need = sz && typeof sz[target.device] === 'number' ? sz[target.device] : 0;
+    if (need > 0 && planMarkSteps(target, entry).some((st) => st.action === 'fetch')) neededGb = need;
   } else {
     const w = entry && entry.install && entry.install.engine && entry.install.engine.weights;
     neededGb = (w && typeof w.size_gb === 'number') ? w.size_gb : 0;
@@ -586,7 +642,8 @@ async function preflightForTarget(cfg, entry, target) {
 async function plan(cfg, entry) {
   const target = resolveTarget(cfg, entry);
   const pf = await preflightForTarget(cfg, entry, target);
-  const steps = serviceTypeFor(entry) === 'voice' ? planVoiceSteps(target, entry, pf.ok) : planComfySteps(target, entry, pf.ok);
+  const st = serviceTypeFor(entry);
+  const steps = st === 'mark' ? planMarkSteps(target, entry) : st === 'voice' ? planVoiceSteps(target, entry, pf.ok) : planComfySteps(target, entry, pf.ok);
   return { target, steps, preflight: pf };
 }
 
@@ -811,6 +868,53 @@ function planVoiceSteps(target, entry, pfOk) {
   steps.push({ kind: 'weights', name: 'weights', from: describeWeightsSource(weights.source), to: target.weightsDir, action: weightsAction });
 
   return steps;
+}
+
+// M2b — the mark-engine plan. Presence = the ONE build marker <root>/.phoenix-acquired.json (garbage reads as absent), never a bare directory.
+const MARK_STEPS = ['venv', 'torch', 'pip', 'checkout', 'warmup', 'offline'];
+function readMarkMarker(root) {
+  try { const m = JSON.parse(fs.readFileSync(path.join(root, markManifest.MARKER_NAME), 'utf8')); return m && typeof m === 'object' && !Array.isArray(m) ? m : null; } catch (_) { return null; }
+}
+function markWeightsPresent(root, marker) {
+  const w = marker && marker.weights && typeof marker.weights === 'object' ? marker.weights : {};
+  for (const k of ['image', 'audio', 'video']) {
+    const list = Array.isArray(w[k]) ? w[k] : [];
+    if (!list.length) return false;   // M3a: an empty weight list is not a build
+    for (const rel of list) {
+      try {
+        if (typeof rel !== 'string' || !rel) return false;
+        const p = path.resolve(root, rel), r = path.relative(path.resolve(root), p);
+        if (!r || r.startsWith('..') || path.isAbsolute(r) || !fs.statSync(p).isFile()) return false;
+      } catch (_) { return false; }
+    }
+  }
+  return true;
+}
+function planMarkSteps(target, entry) {
+  const engine = (entry && entry.install && entry.install.engine) || {};
+  const root = target.engineRoot, device = target.device;
+  const idx = (engine.torch && engine.torch.index && engine.torch.index[device]) || '';
+  const from = {
+    venv: 'python ' + (engine.python || '3'),
+    torch: ((engine.torch && engine.torch.pkgs) || []).join(', ') + (idx ? ' @ ' + idx : ''),
+    pip: ((engine.pins || []).length) + ' pinned packages',
+    checkout: engine.repo ? engine.repo.url + '@' + engine.repo.commit : null,
+    warmup: 'download the TrustMark, VideoSeal and AudioSeal weights',
+    offline: 'run again without network',
+  };
+  const to = { venv: target.venvPath, torch: target.venvPath, pip: target.venvPath, checkout: target.repoDir, warmup: target.cacheDir, offline: target.cacheDir };
+  const mk = readMarkMarker(root);
+  const pyOk = fs.existsSync(venvPython(target.venvPath, hostPlatform()));
+  const repoOk = fs.existsSync(target.repoDir);
+  let act;
+  if (markManifest.markerReady(mk, device) && pyOk && repoOk && markWeightsPresent(root, mk)) {
+    act = { venv: 'skip', torch: 'skip', pip: 'skip', checkout: 'skip', warmup: 'skip', offline: 'skip' };
+  } else if (mk && mk.target === 'mark-build' && mk.pinsId === markManifest.pinsId() && pyOk && repoOk && (mk.state === 'ok' || (mk.state === 'pending' && mk.pending === 'torch'))) {
+    act = { venv: 'skip', torch: 'fetch', pip: 'skip', checkout: 'skip', warmup: 'fetch', offline: 'fetch' };   // device switch / pending / repair: only torch is re-downloaded
+  } else {
+    act = { venv: 'fetch', torch: 'fetch', pip: 'fetch', checkout: 'fetch', warmup: 'fetch', offline: 'fetch' };
+  }
+  return MARK_STEPS.map((k) => ({ kind: k, name: k, from: from[k], to: to[k], action: act[k] }));
 }
 
 // ── 5. status(cfg, entry) → "ready"|"partial"|"missing"|"manual" ──────────────
@@ -1272,12 +1376,250 @@ async function acquireVoiceStep(target, entry, step, opts = {}) {
   }
 }
 
+// ── M2b: mark-engine executor ─────────────────────────────────────────────────
+// Env for EVERY python/pip/git child: the manifest's engine.env (PYTHONUTF8, NO_TORCH_COMPILE) + no pip version check. pip never keeps a cache
+// (--no-cache-dir): nothing is left outside <root> that Remove could not see. Windows = runProc (no shell), POSIX = runShell, like the voice steps.
+function markRel(root, p) {
+  const r = path.relative(path.resolve(root), path.resolve(String(p)));
+  if (!r || r.startsWith('..') || path.isAbsolute(r)) throw new Error('weights landed outside the engine folder: ' + p);
+  return r.split(path.sep).join('/');
+}
+async function acquireMarkStep(target, entry, step, opts = {}) {
+  const engine = entry.install.engine;
+  const device = markManifest.normDevice(opts.device !== undefined ? opts.device : target.device);
+  const ro = { signal: opts.signal, onLine: opts.onLine };
+  const env = Object.assign({}, engine.env || {}, { PIP_DISABLE_PIP_VERSION_CHECK: '1' });
+  const win = hostPlatform() === 'win32';
+  const py = venvPython(target.venvPath, hostPlatform());
+  const pyRun = (args, o) => win
+    ? runProc(py, args, Object.assign({}, ro, { env }, o))
+    : runShell(target, shQ(py) + ' ' + args.map(shQ).join(' '), Object.assign({}, ro, { env }, o));
+  const git = (args, o) => win
+    ? gitLocal(args, Object.assign({}, ro, o))
+    : runShell(target, GIT_NOPROMPT_SH + ' ' + args.map(shQ).join(' '), Object.assign({}, ro, o));
+
+  switch (step.kind) {
+    case 'venv': {
+      if (win) {
+        fs.mkdirSync(target.engineRoot, { recursive: true });
+        const p = await findWinPython(engine.python, ro);
+        await runProc(p.cmd, [...p.pre, '-m', 'venv', target.venvPath], Object.assign({ label: 'venv creation', env }, ro));
+      } else {
+        await runShell(target, `mkdir -p ${shQ(target.engineRoot)} && python${engine.python} -m venv ${shQ(target.venvPath)}`, Object.assign({ label: 'venv creation', env }, ro));
+      }
+      return;
+    }
+    case 'torch': {
+      const pkgs = engine.torch.pkgs;
+      if (opts.reinstallTorch) {   // a device switch: pip would call 2.15.0+cpu "already satisfied" for ==2.15.0, so the old build goes first
+        await pyRun(['-m', 'pip', 'uninstall', '-y', ...pkgs.map((p) => String(p).split('==')[0])], { label: 'pip uninstall (torch)', timeout: 600000 });
+      }
+      await pyRun(['-m', 'pip', 'install', '--no-cache-dir', ...pkgs, '--index-url', engine.torch.index[device]], { label: 'pip install (torch ' + device + ')', timeout: 3600000 });
+      return;
+    }
+    case 'pip':
+      await pyRun(['-m', 'pip', 'install', '--no-cache-dir', ...engine.pins], { label: 'pip install', timeout: 1800000 });
+      return;
+    case 'checkout': {
+      const { url, commit } = engine.repo;
+      const repoDir = target.repoDir;
+      if (!fs.existsSync(path.join(repoDir, '.git'))) {
+        fs.mkdirSync(target.engineRoot, { recursive: true });
+        await git(['clone', url, repoDir], { label: 'git clone', timeout: 600000 });
+      }
+      let have = true;
+      try { await git(['-C', repoDir, 'cat-file', '-e', commit + '^{commit}'], { label: 'git cat-file', timeout: 60000 }); }
+      catch (e) { if (e && e.cancelled) throw e; have = false; }
+      if (!have) await git(['-C', repoDir, 'fetch', 'origin'], { label: 'git fetch', timeout: 600000 });
+      await git(['-C', repoDir, 'checkout', '--force', commit], { label: 'git checkout', timeout: 120000 });
+      const r = await git(['-C', repoDir, 'rev-parse', 'HEAD'], { label: 'git rev-parse', timeout: 60000 });
+      if (String((r && r.stdout) || '').trim() !== commit) throw new Error('the VideoSeal checkout is not at the pinned commit ' + commit);
+      return;
+    }
+    case 'warmup': {
+      const eng = require('./marking/engine.js');
+      const res = await eng.warmupAt({ root: target.engineRoot, device, offline: false, signal: opts.signal, onLine: opts.onLine, timeoutMs: 3600000 });
+      const files = (res && res.files && typeof res.files === 'object') ? res.files : {};
+      const w = { image: [], audio: [], video: [] };
+      for (const k of Object.keys(w)) w[k] = (Array.isArray(files[k]) ? files[k] : []).map((p) => markRel(target.engineRoot, p));
+      for (const k of ['image', 'audio', 'video']) if (!w[k].length) throw new Error('the warmup reported no ' + k + ' weights \u2014 the engine is not ready');
+      if (opts.out) opts.out.weights = w;
+      return;
+    }
+    case 'offline': {
+      // warmupAt({offline:true}) itself rejects a run whose netAttempts is not exactly 0 (also a missing one): no second check here
+      const eng = require('./marking/engine.js');
+      try { await eng.warmupAt({ root: target.engineRoot, device, offline: true, signal: opts.signal, onLine: opts.onLine, timeoutMs: 3600000 }); }
+      catch (e) {
+        if (e && !e.cancelled && /MARK_NETWORK|tried to reach the network/.test(String(e.message))) throw new Error('offline check failed \u2014 the engine tried to reach the network (' + String(e.message).slice(0, 200) + ')');
+        throw e;
+      }
+      return;
+    }
+    default:
+      throw new Error(`unknown mark step kind "${step.kind}"`);
+  }
+}
+
+function writeMarkMarkerAtomic(root, body) { writeMarkJsonAtomic(path.join(root, markManifest.MARKER_NAME), body); }
+function writeMarkJsonAtomic(mp, body) {
+  fs.mkdirSync(path.dirname(mp), { recursive: true });
+  const tmp = mp + '.tmp-' + process.pid;
+  try { fs.writeFileSync(tmp, JSON.stringify(body)); fs.renameSync(tmp, mp); }
+  catch (e) { try { fs.unlinkSync(tmp); } catch (_) {} throw e; }
+}
+
+// Per-item ownership lives in marking/ownership.js (the one module: downloader acquire + uninstall plan + Settings). This file only asks it.
+const markOwnership = require('./marking/ownership.js');
+const markItemsOwned = (target, marker) => markOwnership.ownedItems(target.engineRoot, marker, path.basename(target.repoDir));
+// lstat-based presence: a dangling link / junction still counts as "there" (never claim or build over it)
+function pathPresent(p) { try { fs.lstatSync(p); return true; } catch (_) { return false; } }
+function emptyRealDir(p) { try { return markOwnership.isRealDir(p) && fs.readdirSync(p).length === 0; } catch (_) { return false; } }
+
+// The dependent chain venv → torch → pip → checkout → warmup → offline. Honours plan()'s fresh actions, the first failure/cancel halts. The build marker is
+// written ONLY after every step passed (atomically); a run that has to fetch first turns an existing marker 'pending' so a killed run never leaves an 'ok'
+// marker that no longer matches the venv.
+// Ownership protocol (M3a, create first, claim second): the three folders the steps create (venv, checkout, cache) are made by Phoenix itself with a
+// NON-recursive mkdir (EEXIST = not ours = refused), their identity (inode + birth time) is recorded, THEN the claim is written, THEN the step runs.
+async function acquireMark(target, entry, steps, ctx) {
+  const { onProgress, signal, lineCb } = ctx;
+  const aborted = () => !!(signal && signal.aborted);
+  const done = [], skipped = [], failed = [], warnings = [];
+  const out = {};
+  const root = target.engineRoot;
+  const m0 = readMarkMarker(root);
+  const anyFetch = steps.some((st) => st.action === 'fetch');
+  const result = (extra) => Object.assign({ done, skipped, failed, warnings, device: target.device }, extra || {});
+  const venvStep = steps.find((st) => st.kind === 'venv');
+  const reinstallTorch = !!(venvStep && venvStep.action === 'skip');
+  const folderError = (msg) => { failed.push({ name: 'folder', error: msg }); onProgress({ phase: 'error', step: { kind: 'folder', name: 'folder' }, error: msg }); return result(); };
+
+  // ownership: Phoenix only builds into / removes from a root it owns (its own ownership file, or a valid build marker of an older run)
+  const ownedList = markItemsOwned(target, m0);
+  const owned = ownedList !== null;
+  const ownedNow = ownedList || [];
+  // an item that exists, is not Phoenix's and is not an EMPTY real folder (the leftover of a kill between mkdir and claim: adopted below) is foreign
+  const unowned = [target.venvPath, target.repoDir, target.cacheDir].filter((p) => pathPresent(p) && !ownedNow.includes(path.basename(p)) && !emptyRealDir(p));
+  if (anyFetch && unowned.length) {
+    return folderError(root + ' already holds ' + unowned.map((p) => path.basename(p)).join('/') + ' that Phoenix did not install — choose an empty folder');
+  }
+  const items = ownedNow.slice();   // owned = listed + still there + same identity: a claim whose folder is gone or was swapped is dropped
+  const oldOwner = markOwnership.readOwnerFile(root);
+  const ids = {};
+  for (const n of items) ids[n] = (oldOwner && oldOwner.ids && typeof oldOwner.ids[n] === 'string' && oldOwner.ids[n]) || markOwnership.identityOf(path.join(root, n));
+  const writeOwner = () => markOwnership.writeOwner(root, items, ids);
+  const hasIds = !!(oldOwner && Array.isArray(oldOwner.items) && oldOwner.ids && typeof oldOwner.ids === 'object' && !Array.isArray(oldOwner.ids));
+  const pruned = hasIds && oldOwner.items.length !== items.length;
+  if ((anyFetch || (owned && m0)) && (!oldOwner || !hasIds || pruned)) {
+    try { writeOwner(); }
+    catch (e) { return folderError(String((e && e.message) || e)); }
+  }
+  // 'full' = venv/pip/checkout are part of this run (a kill leaves them unproven); 'torch' = only the device / weights part
+  const fullRun = steps.some((st) => ['venv', 'pip', 'checkout'].includes(st.kind) && st.action === 'fetch');
+  if (anyFetch && m0 && (m0.state !== 'pending' || (fullRun && m0.pending !== 'full'))) {
+    try { writeMarkMarkerAtomic(root, Object.assign({}, m0, { state: 'pending', pending: fullRun || m0.pending === 'full' ? 'full' : 'torch' })); }
+    catch (e) { const msg = String((e && e.message) || e); failed.push({ name: 'marker', error: msg }); onProgress({ phase: 'error', step: { kind: 'marker', name: 'marker' }, error: msg }); return result(); }
+  }
+
+  for (const step of steps) {
+    onProgress({ phase: 'step-start', step });
+    if (aborted()) { failed.push({ name: step.name, error: 'cancelled', cancelled: true }); onProgress({ phase: 'cancelled', step }); break; }
+    if (step.action === 'manual') { failed.push({ name: step.name, error: 'no install source declared — install manually' }); onProgress({ phase: 'manual', step }); break; }
+    if (step.action === 'skip') { skipped.push(step.name); onProgress({ phase: 'skip', step }); continue; }
+    let folderStep = false;
+    try {
+      const claim = { venv: target.venvPath, checkout: target.repoDir, warmup: target.cacheDir }[step.kind];
+      if (claim) {
+        const nm = path.basename(claim);
+        if (!items.includes(nm)) {
+          folderStep = true;
+          if (pathPresent(claim)) {
+            if (!emptyRealDir(claim)) throw new Error(claim + ' already exists and is not Phoenix’s — choose an empty folder');   // (the start check refuses this first)
+          } else {
+            fs.mkdirSync(root, { recursive: true });
+            try { fs.mkdirSync(claim); }   // NON-recursive: EEXIST = somebody else made it between the check and now
+            catch (e) { if (e && e.code === 'EEXIST') throw new Error(claim + ' already exists and is not Phoenix’s — choose an empty folder'); throw e; }
+          }
+          const id = markOwnership.identityOf(claim);
+          if (!id) throw new Error('could not record ' + nm + ' as Phoenix’s (not a plain folder)');
+          items.push(nm); ids[nm] = id; writeOwner();   // created first, claimed second, the step runs third
+          folderStep = false;
+        }
+      }
+      await acquireMarkStep(target, entry, step, { signal, onLine: lineCb(step), out, reinstallTorch });
+      done.push(step.name);
+      onProgress({ phase: 'done', step });
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      const cancelled = !!(e && e.cancelled) || aborted();
+      failed.push({ name: folderStep ? 'folder' : step.name, error: cancelled ? 'cancelled' : msg, cancelled });
+      onProgress({ phase: cancelled ? 'cancelled' : 'error', step: folderStep ? { kind: 'folder', name: 'folder' } : step, error: msg });
+      break;
+    }
+  }
+
+  if (!anyFetch && !failed.length) return result();
+
+  const lockLost = () => !require('./marking/engine.js').holdsLock(root);
+  const lostMsg = 'the install lock of ' + root + ' was taken over by another process \u2014 install again';
+  if (!failed.length && !aborted()) {
+    if (lockLost()) { failed.push({ name: 'folder', error: lostMsg }); onProgress({ phase: 'error', step: { kind: 'folder', name: 'folder' }, error: lostMsg }); return result(); }
+    try { writeMarkMarkerAtomic(root, markManifest.markerBody({ device: target.device, weights: out.weights })); }
+    catch (e) { const msg = String((e && e.message) || e); failed.push({ name: 'marker', error: msg }); onProgress({ phase: 'error', step: { kind: 'marker', name: 'marker' }, error: msg }); }
+    return result();
+  }
+
+  // GPU rollback: "GPU chosen without a working CUDA → honest error, stays CPU". Only for a CPU build that was ok at the start (same pins).
+  const first = failed[0];
+  const fromTorchOn = first && MARK_STEPS.indexOf(first.name) >= 1;
+  if (target.device === 'cuda' && !(first && first.cancelled) && !aborted() && fromTorchOn && !fullRun && m0 && m0.state === 'ok' && m0.device === 'cpu' && m0.pinsId === markManifest.pinsId()) {
+    const rb = {};
+    try {
+      for (const k of ['torch', 'warmup', 'offline']) {
+        const step = { kind: k, name: k, from: 'back to the CPU build', to: target.venvPath, action: 'fetch' };
+        onProgress({ phase: 'step-start', step });
+        await acquireMarkStep(target, entry, step, { signal, device: 'cpu', onLine: lineCb(step), out: rb, reinstallTorch: true });
+        onProgress({ phase: 'done', step });
+      }
+      if (lockLost()) throw new Error(lostMsg);
+      writeMarkMarkerAtomic(root, markManifest.markerBody({ device: 'cpu', weights: rb.weights }));
+      const w = 'GPU build failed — marking stays on CPU: ' + first.error;
+      warnings.push(w);
+      onProgress({ phase: 'warn', step: { kind: 'torch', name: 'torch' }, warning: w });
+      return result({ rolledBack: true });
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      onProgress({ phase: (e && e.cancelled) ? 'cancelled' : 'error', step: { kind: 'torch', name: 'torch' }, error: 'back to CPU failed: ' + msg });   // the marker stays pending: not ready, honest
+    }
+  }
+  return result();
+}
+
 // ── 6. acquire(cfg, entry, {onProgress, signal}) → { done, skipped, failed, warnings } ─
 // Async + cancellable + progress-reporting (spec FIX #2). Runs the same plan()-driven step loop as
 // before, but every executor is now a cancellable Promise (opts.signal → SIGKILL the child) that
 // streams its output lines through onProgress. Completion markers are written only on real success
 // (#1/#3). onProgress phases: step-start | line | skip | done | manual | warn | error | cancelled.
 async function acquire(cfg, entry, opts = {}) {
+  // M3a: a mark-engine run sets the cross-process "installing" guard FIRST (synchronously, before any await) and clears it last — so the server route AND the CLI are covered
+  let lockRoot = null;
+  if (serviceTypeFor(entry) === 'mark') {
+    try { const t = resolveMarkTarget(cfg, entry); if (t.kind === 'local' && t.engineRoot) lockRoot = t.engineRoot; } catch (_) { lockRoot = null; }
+    if (lockRoot) {
+      const eng = require('./marking/engine.js');
+      const lk = eng.setInstalling(lockRoot, true);
+      if (!lk.ok) {
+        lockRoot = null;   // refused: nothing of ours to release
+        const onP = typeof opts.onProgress === 'function' ? opts.onProgress : () => {};
+        onP({ phase: 'error', step: { kind: 'folder', name: 'folder' }, error: lk.error });
+        return { done: [], skipped: [], failed: [{ name: 'folder', error: lk.error }], warnings: [], device: markManifest.normDevice(entry && entry.device) };
+      }
+    }
+  }
+  try { return await acquireRun(cfg, entry, opts); }
+  finally { if (lockRoot) require('./marking/engine.js').setInstalling(lockRoot, false); }
+}
+async function acquireRun(cfg, entry, opts = {}) {
   const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : () => {};
   const signal = opts.signal || null;
   const aborted = () => !!(signal && signal.aborted);
@@ -1300,6 +1642,8 @@ async function acquire(cfg, entry, opts = {}) {
   const done = [], skipped = [], failed = [], warnings = [];
   const serviceType = serviceTypeFor(entry);
   const warn = (step, warning) => { warnings.push(warning); onProgress({ phase: 'warn', step, warning }); };
+
+  if (serviceType === 'mark') return acquireMark(target, entry, steps, { onProgress, signal, lineCb });
 
   if (serviceType === 'voice') {
     // Voice steps form a DEPENDENT chain (venv → pip/clone/requirements → weights). Two rules the
@@ -1435,6 +1779,7 @@ function uninstallPlan(cfg, entry, ctx) {
   ctx = ctx || {};
   const e = entry || {};
   const out = (ok, reason) => ({ ok, reason: ok ? undefined : reason, remove: [], keep: [], manual: [], unsafe: false, total_gb: 0, trash_root: null });
+  if (serviceTypeFor(e) === 'mark') return uninstallPlanMark(cfg, e, ctx, out);
   if (e.stage === 'voice') return out(false, 'voice engines: later');
   const target = resolveTarget(cfg, e);
   if (target.kind === 'supervisor') return out(false, 'uninstall on a remote machine comes later');
@@ -1513,6 +1858,32 @@ function uninstallPlan(cfg, entry, ctx) {
   return res;
 }
 
+// M2b — what Remove moves for the mark engine: the venv, the VideoSeal checkout, the cache (weights) and the build marker, whichever exist.
+// Refused while an install runs (ctx.running), while a marking job runs (ctx.busy) and when nothing is installed.
+function uninstallPlanMark(cfg, e, ctx, out) {
+  const target = resolveMarkTarget(cfg, e);
+  if (target.kind !== 'local') return out(false, target.reason || 'no install folder configured');
+  if (ctx.running) return out(false, 'an install of content marking is running — wait for it to finish');
+  if (ctx.busy) return out(false, 'a file is being marked right now — wait for it to finish');
+  const root = target.engineRoot;
+  if (require('./marking/engine.js').installing(root)) return out(false, 'an install of content marking is running \u2014 wait for it to finish');   // also another process (a CLI install / a Phoenix server)
+  const ownedItems = markItemsOwned(target, readMarkMarker(root));
+  if (ownedItems === null) return out(false, 'Phoenix did not install the engine in ' + root + ' \u2014 nothing was moved');
+  const res = out(true);
+  res.warning = 'Phoenix moved the engine to the trash folder; delete it there to free the space';
+  res.trash_root = path.join(root, TRASH_DIR);
+  for (const [kind, p] of [['venv', target.venvPath], ['checkout', target.repoDir], ['cache', target.cacheDir]]) {
+    if (!localPathExists(p)) continue;
+    if (ownedItems.includes(path.basename(p))) res.remove.push({ kind, path: p });
+    else res.manual.push({ what: p, why: 'not installed by Phoenix \u2014 left in place' });
+  }
+  for (const [kind, p] of [['marker', path.join(root, MARKER_NAME)], ['owner', path.join(root, markManifest.OWNER_NAME)]]) {
+    if (localPathExists(p)) res.remove.push({ kind, path: p });
+  }
+  if (!res.remove.length) return out(false, 'nothing to remove — content marking is not installed');
+  return res;
+}
+
 // Moves plan.remove into <root>/.phoenix-trash/<ISO time>/<path relative to root>. Everything is validated BEFORE the first move
 // (outside the root, `..`, a parent or the item itself resolving outside via a symlink → refused, nothing moved); then a failed
 // move stops the run and reports what already moved. → { ok, moved:[{from,to}], trash, error? }
@@ -1521,7 +1892,7 @@ function uninstallMove(cfg, entry, plan, opts) {
   if (!plan || plan.ok !== true || !Array.isArray(plan.remove)) return fail('nothing to do — the plan is not ok');
   const target = resolveTarget(cfg, entry || {});
   if (target.kind !== 'local') return fail('uninstall works on a local install folder only');
-  const root = path.resolve(String(cfg.comfyInstall[target.instance].root));
+  const root = serviceTypeFor(entry) === 'mark' ? path.resolve(String(target.engineRoot)) : path.resolve(String(cfg.comfyInstall[target.instance].root));
   let realRoot;
   try { realRoot = fs.realpathSync(root); } catch (_) { return fail('install folder not found: ' + root); }
   const inside = (base, p) => { const rel = path.relative(base, p); return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel); };
@@ -1540,14 +1911,56 @@ function uninstallMove(cfg, entry, plan, opts) {
     } catch (e) { return fail('refused: cannot check ' + p + ' (' + ((e && e.code) || e) + ')'); }
     const to = path.join(trash, path.relative(root, p));
     if (fs.existsSync(to)) return fail('refused: ' + to + ' already exists');
-    jobs.push({ from: p, to });
+    jobs.push({ from: p, to, kind: item && item.kind });
   }
+  // M3a (mark engine AND ComfyUI): only when something will move, and BEFORE the first move —
+  // the trash folder must be a real folder inside the real root (not a link / junction leading elsewhere), and the stamp folder is created
+  // EXCLUSIVELY (non-recursive: an existing one, e.g. a pre-made junction, is refused) and must resolve inside the real root.
+  if (jobs.length) {
+    const tp = path.join(root, TRASH_DIR);
+    let lst = null;
+    try { lst = fs.lstatSync(tp); } catch (e) { if (!e || e.code !== 'ENOENT') return fail('refused: cannot check ' + tp + ' (' + ((e && e.code) || e) + ')'); }
+    if (lst) {
+      let ok = lst.isDirectory() && !lst.isSymbolicLink();
+      if (ok) { try { const rp = path.relative(realRoot, fs.realpathSync(tp)); ok = !!rp && !rp.startsWith('..') && !path.isAbsolute(rp); } catch (_) { ok = false; } }
+      if (!ok) return fail('refused: ' + tp + ' is not a plain folder inside the install folder \u2014 nothing was moved');
+    }
+    try {
+      try { fs.mkdirSync(tp); } catch (e) { if (!e || e.code !== 'EEXIST') throw e; }
+      fs.mkdirSync(trash);
+      const rp = path.relative(realRoot, fs.realpathSync(trash));
+      if (!rp || rp.startsWith('..') || path.isAbsolute(rp)) return fail('refused: ' + trash + ' resolves outside the install folder - nothing was moved');
+    } catch (e) { return fail('refused: cannot create the trash folder ' + trash + ' (' + ((e && e.code) || e) + ') - nothing was moved'); }
+  }
+  // identities recorded in the ownership file (read BEFORE the first move: the file itself is moved last)
+  const recIds = serviceTypeFor(entry) === 'mark' ? (() => { const o = markOwnership.readOwnerFile(root); return o && o.ids && typeof o.ids === 'object' && !Array.isArray(o.ids) ? o.ids : null; })() : null;
+  // right before EACH move: the world must still look like it did at validation (narrows a same-user race; Node core has no handle-based move)
+  const stillOk = (j) => {
+    try {
+      const rp = path.relative(realRoot, fs.realpathSync(trash));
+      const tl = fs.lstatSync(trash);
+      if (!rp || rp.startsWith('..') || path.isAbsolute(rp) || !tl.isDirectory() || tl.isSymbolicLink()) return false;
+      if (!inside(realRoot, path.join(fs.realpathSync(path.dirname(j.from)), path.basename(j.from)))) return false;
+      if (fs.lstatSync(j.from).isSymbolicLink() && !inside(realRoot, fs.realpathSync(j.from))) return false;
+      if (['venv', 'checkout', 'cache'].includes(j.kind) && serviceTypeFor(entry) === 'mark') {
+        const rec = recIds && recIds[path.basename(j.from)];
+        if (typeof rec === 'string') { if (markOwnership.identityOf(j.from) !== rec) return false; }
+        else if (!markOwnership.isRealDir(j.from)) return false;
+      }
+      return true;
+    } catch (_) { return false; }
+  };
   const moved = [];
   for (const j of jobs) {
+    if (!stillOk(j)) {
+      const r = fail('refused: ' + j.from + ' changed during Remove \u2014 stopped', moved);
+      r.trash = moved.length ? trash : null;
+      return r;
+    }
     try {
       fs.mkdirSync(path.dirname(j.to), { recursive: true });
       fs.renameSync(j.from, j.to);
-      moved.push(j);
+      moved.push({ from: j.from, to: j.to });
     } catch (e) {
       const r = fail('move failed for ' + j.from + ': ' + ((e && e.message) || e), moved);
       r.trash = moved.length ? trash : null;

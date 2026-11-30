@@ -1,5 +1,21 @@
       // ── Send ────────────────────────────────────────────────────────────────
 
+      // F1: ONE stop path for the chat /stop and the Stop button in the Create pipeline bar (POST /stop, no body).
+      async function runStop() {
+        const btns = document.querySelectorAll('[data-pipe-stop]'); btns.forEach(function (b) { b.disabled = true; });
+        const startedWith = createPipe.get();
+        try {
+          const res  = await fetch('/stop', { method: 'POST' });
+          const data = await res.json();
+          appendBubble('phoenix', stopResultText(data));
+          if (!data.stopped && !data.job && startedWith != null && createPipe.get() === startedWith) createPipe.set({ imageJob: null });
+        } catch (e) {
+          appendBubble('error', 'Stop failed: ' + e.message);
+        } finally {
+          document.querySelectorAll('[data-pipe-stop]').forEach(function (b) { b.disabled = false; });
+        }
+      }
+
       async function sendChat(message, noTool) {
         appendBubble('user', message);
         clearGateWaiting();
@@ -92,27 +108,7 @@
             return;
           }
           if (cmd === '/stop') {
-            (async () => {
-              try {
-                const res  = await fetch('/stop', { method: 'POST' });
-                const data = await res.json();
-                if (data.stopped) {
-                  appendBubble('phoenix', 'Stopped the ' + (data.stage || 'running') + ' stage. ComfyUI: ' + data.comfyui + '.');
-                } else if (data.job) {
-                  // A job in the slot with no live stage child: between stages, or parked
-                  // at a gate. Say that, instead of claiming nothing is running.
-                  var secs = Math.round((data.job.runningMs || 0) / 1000);
-                  appendBubble('phoenix',
-                    'Job #' + data.job.id + ' (' + data.job.label + ') is still in the slot after ' + secs +
-                    's, but no compute stage is active right now — it is between stages or waiting at a gate. ' +
-                    'Nothing to interrupt at this moment; try again once a stage is running.');
-                } else {
-                  appendBubble('phoenix', 'Nothing is running — no job, no stage.');
-                }
-              } catch (e) {
-                appendBubble('error', 'Stop failed: ' + e.message);
-              }
-            })();
+            runStop();
             return;
           }
           if (cmd === '/help') {
@@ -165,7 +161,7 @@
         const act = btn.dataset.action;
         if (act === 'approve-prompt') {
           const { pos, neg } = parsePromptText(promptEditEl ? promptEditEl.value : '');
-          if (pos) postAction('generate_image', { prompt: pos, negative: neg });
+          if (pos) postAction('generate_image', { prompt: pos, negative: neg, label: pos });
           else postAction('generate_image', {});
         } else if (act === 'regen-prompt') {
           postAction('generate_image', {});
@@ -270,7 +266,7 @@
           if (imageFromUser) { appendBubble('phoenix', 'Can’t regenerate a loaded image — it has no source prompt. Use "Make 3D" on it, or type a prompt in chat to generate a fresh image.'); return; }
           const src = imagePromptEditEl ? imagePromptEditEl.value : '';
           const { pos, neg } = parsePromptText(src);
-          if (pos) postAction('generate_image', { prompt: pos, negative: neg });
+          if (pos) postAction('generate_image', { prompt: pos, negative: neg, label: pos });
           else postAction('generate_image', {});   // empty box → metaprompter from description
         } else if (act === 'make-3d') {
           postAction('image_to_3d', {});

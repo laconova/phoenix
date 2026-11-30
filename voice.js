@@ -56,7 +56,7 @@ function fullCfg() {
   try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'phoenix-config.json'), 'utf8')) || {}; } catch (_) { return {}; }
 }
 // VO1b: shown whenever a CrispASR-only action (bake a pack, list voice packs) has no CrispASR server to talk to.
-const NEEDS_CRISPASR = 'This needs a CrispASR speech server (voice.api). Chatterbox needs no pack — pick a reference voice instead.';
+const NEEDS_CRISPASR = 'This needs a CrispASR speech server (Settings → Voice engines → Speech server). Chatterbox needs no pack — pick a reference voice instead.';
 
 // Where ffmpeg lives. Explicit config wins; otherwise the imageio-ffmpeg binary that
 // ships with the Python toolchain — it is present but NOT on PATH, which is why a bare
@@ -127,7 +127,7 @@ function parseSeed(seed) {
 
 async function health() {
   const base = apiBase();
-  if (!base) return { ok: false, error: 'voice.api is not set in phoenix-config.json' };
+  if (!base) return { ok: false, error: 'No speech server is set — enter its address in Settings → Voice engines → Speech server (CrispASR).' };
   try {
     const r = await request(base + '/health', { timeoutMs: 8000 });
     if (r.status !== 200) return { ok: false, error: 'speech server answered HTTP ' + r.status };
@@ -498,7 +498,7 @@ function dispatcherShutdown() {
 }
 
 // ── Settings → Voice engines (VO1b) ───────────────────────────────────────────────────
-// A view + validated writes for voice.dispatcher / voiceInstall.voice / voice.watermark / voice.consentAck, so a
+// A view + validated writes for voice.dispatcher / voiceInstall.voice / voice.consentAck, so a
 // customer never edits phoenix-config.json by hand. server.js calls settingsView() (GET/POST /config) and
 // validateSettings()+applySettings() (POST /config); nothing here touches the disk but statfsSync.
 const DEFAULT_ROOT_NAME = 'voice-engines-env';
@@ -536,8 +536,20 @@ async function freeGbUncached(p) {
 function engineInstalledAt(root) {
   try { return !!root && (fs.existsSync(path.join(root, 'venv', 'Scripts', 'python.exe')) || fs.existsSync(path.join(root, 'venv', 'bin', 'python'))); } catch (_) { return false; }
 }
+// Art. 50 M3b: a voice.watermark value left in phoenix-config.json is ignored (never deleted); one log line per process.
+let wmNoted = false;
+function noteIgnoredWatermark(full) {
+  try {
+    if (wmNoted) return;
+    const v = full && typeof full === 'object' ? full.voice : null;
+    if (!v || typeof v !== 'object' || !Object.prototype.hasOwnProperty.call(v, 'watermark')) return;
+    wmNoted = true;
+    console.log('[voice] voice.watermark in phoenix-config.json is ignored — speech is watermarked by content marking (AudioSeal); the Perth watermark is always off.');
+  } catch (_) { /* never throws */ }
+}
 function settingsView(full) {
   const f = full || fullCfg();
+  noteIgnoredWatermark(f);
   const v = (f && f.voice && typeof f.voice === 'object') ? f.voice : {};
   const mode = wfLib.dispatcherMode(v);
   const vi = plainObj(f && f.voiceInstall) ? f.voiceInstall.voice : null;
@@ -547,7 +559,7 @@ function settingsView(full) {
   return {
     dispatcherLocal: mode === 'local', rig: v.dispatcher === true, mode,
     installRoot: root, defaultRoot: defaultInstallRoot(), installed: engineInstalledAt(root),
-    port, watermark: v.watermark !== false, consentAck: v.consentAck === true,
+    port, consentAck: v.consentAck === true, api: typeof v.api === 'string' ? v.api : '',
     needGb: ENGINE_NEED_GB, freeGb: freeGbAt(root),
   };
 }
@@ -568,7 +580,7 @@ function insideDir(p, dir) {
   const rel = path.relative(normForCompare(dir), normForCompare(p));
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
-const VOICE_KEYS = ['dispatcherLocal', 'installRoot', 'port', 'watermark', 'consentAck'];
+const VOICE_KEYS = ['dispatcherLocal', 'installRoot', 'port', 'consentAck', 'api'];
 // -> { error, field } | { staged }
 function validateSettings(b) {
   if (!b || typeof b !== 'object' || Array.isArray(b)) return { error: 'Voice settings must be an object.', field: 'voice' };
@@ -592,11 +604,16 @@ function validateSettings(b) {
     if (!Number.isInteger(b.port) || b.port < 1024 || b.port > 65535) return { error: 'Port must be a whole number between 1024 and 65535.', field: 'port' };
     st.port = b.port;
   }
-  for (const k of ['watermark', 'consentAck']) {
-    if (k in b) {
-      if (typeof b[k] !== 'boolean') return { error: (k === 'watermark' ? 'Watermark' : 'Consent') + ' must be true or false.', field: k };
-      st[k] = b[k];
-    }
+  if ('consentAck' in b) {
+    if (typeof b.consentAck !== 'boolean') return { error: 'Consent must be true or false.', field: 'consentAck' };
+    st.consentAck = b.consentAck;
+  }
+  if ('api' in b) {   // v1.10.2 F5: the speech server (CrispASR) address; '' clears it
+    const ERR = { error: 'Speech server must be an http:// or https:// address.', field: 'api' };
+    if (typeof b.api !== 'string') return ERR;
+    const a = b.api.trim();
+    if (a) { let u = null; try { u = new URL(a); } catch (_) { return ERR; } if (u.protocol !== 'http:' && u.protocol !== 'https:') return ERR; }
+    st.api = a;
   }
   if (!Object.keys(st).length) return { error: 'No voice settings provided.', field: 'voice' };
   return { staged: st };
@@ -606,6 +623,11 @@ function applySettings(fresh, st) {
   if (!fresh.voice || typeof fresh.voice !== 'object') fresh.voice = {};
   const v = fresh.voice;
   if (v.dispatcher === true && ('dispatcherLocal' in st)) return { error: 'The voice server is set in phoenix-config.json and cannot be changed here.', field: 'dispatcherLocal' };
+  if ('api' in st) {
+    if (v.dispatcher === true) return { error: 'The speech server is set by the separate voice server (phoenix-config.json) and cannot be changed here.', field: 'api' };
+    const a = String(st.api).replace(/\/+$/, '');
+    if (a) v.api = a; else delete v.api;
+  }
   if (!plainObj(fresh.voiceInstall)) fresh.voiceInstall = {};
   const oldRoot = (plainObj(fresh.voiceInstall.voice) && fresh.voiceInstall.voice.root) || null;
   const cp0 = (v.dispatcher && typeof v.dispatcher === 'object') ? Number(v.dispatcher.port) : NaN;
@@ -624,7 +646,6 @@ function applySettings(fresh, st) {
   const vi = fresh.voiceInstall.voice && typeof fresh.voiceInstall.voice === 'object' ? fresh.voiceInstall.voice : null;
   if ('installRoot' in st) fresh.voiceInstall.voice = Object.assign({}, vi || {}, { root: st.installRoot, via: (vi && vi.via) || 'local' });
   else if (st.dispatcherLocal === true && !(vi && vi.root)) fresh.voiceInstall.voice = Object.assign({}, vi || {}, { root: defaultInstallRoot(), via: (vi && vi.via) || 'local' });
-  if ('watermark' in st) v.watermark = st.watermark;
   if ('consentAck' in st) v.consentAck = st.consentAck;
   const nowRoot = fresh.voiceInstall.voice && fresh.voiceInstall.voice.root;
   if ('installRoot' in st) invalidateFreeSpace();
@@ -644,7 +665,7 @@ async function speak({ voice, text, effect, strength, engine, seed, reference, c
   // nor a voice pack (the reference WAV is the voice). crispasr and everything else is unchanged.
   const engId = (engine == null || engine === '') ? 'crispasr' : String(engine);
   const localRoute = engId !== 'crispasr' && wfLib.dispatcherMode(cfg()) === 'local';
-  if (!base && !localRoute) return { error: 'voice.api is not set in phoenix-config.json' };
+  if (!base && !localRoute) return { error: 'No speech server is set — enter its address in Settings → Voice engines → Speech server (CrispASR).' };
   if (!voice && !localRoute) return { error: 'pick a voice pack first' };
   // A pack name is a NAME, never a path: `voice` goes into the output filename below (path.join). Without
   // this guard a name like "../../characters/hero" would write the WAV outside OUT_DIR (fixed 2026-08-02).
@@ -683,8 +704,9 @@ async function speak({ voice, text, effect, strength, engine, seed, reference, c
 
   const reqBody = { model: 'tada', voice, input: String(text), engine: eng.id };
   if (sendSeed) reqBody.params = { seed: seedInfo.value };
-  // VO1b: the Perth watermark is ON unless the user explicitly turned it off in Settings -> Voice engines.
-  if (eng.id !== 'crispasr' && cfg().watermark === false) reqBody.params = Object.assign(reqBody.params || {}, { watermark: false });
+  // Art. 50 M3b: the Perth watermark is always off; speech is watermarked by content marking (AudioSeal) after the take.
+  if (eng.id !== 'crispasr') reqBody.params = Object.assign(reqBody.params || {}, { watermark: false });
+  noteIgnoredWatermark(fullCfg());
 
   // VO1 reference voice. Phoenix resolves the chosen NAME to an absolute path under sounds/refs/ (basename
   // only, .wav only) and sends that as `reference`. Local mode requires one - there is no default voice.
@@ -747,38 +769,83 @@ async function speak({ voice, text, effect, strength, engine, seed, reference, c
   const wm = (hdrWm === 'on' || hdrWm === 'off' || hdrWm === 'failed') ? hdrWm : null;
   const wmReason = (wm === 'failed' && r.headers['x-voice-watermark-reason']) ? String(r.headers['x-voice-watermark-reason']).slice(0, 200) : null;
   const seedSuffix = respSeed != null ? ('_s' + respSeed) : '';
-  const named_base = base_name + seedSuffix;
-  const rawFile = path.join(OUT_DIR, named_base + ((effect || hasRack) ? '_raw.wav' : '.wav'));
-
   // #24: the engine's metadata chunks (LIST/Lavf ...) are dropped before the write; fmt and data stay. A C2PA-signed take stays untouched: its hash covers LIST and the audio, so stripping would break the signature. Never fails a take.
   let rawBuf = r.buf;
   try { rawBuf = require('./wav-trim').stripWavMeta(r.buf); } catch (_) { /* stripping never fails a take */ }
-  fs.writeFileSync(rawFile, rawBuf);
+  // Art. 50 M3b r3: a take NEVER reuses an existing file name. Claim order: for an effect/rack take the FINAL name <base>.wav first (empty placeholder, 'wx'; ffmpeg runs with -y and
+  // overwrites it), then the raw name <base>_raw.wav ('wx', the bytes are written through that fd); a dry take claims just <base>.wav. On EEXIST the claims are released and the stamp
+  // moves +1 s (same YYYY-MM-DDTHH-MM-SS format) - up to 60 tries.
+  const withFx = !!(effect || hasRack);
+  let named_base = null, rawFile = null, finalFile = null, placeholder = null;
+  {
+    const t0 = Date.parse(stamp.slice(0, 10) + 'T' + stamp.slice(11).replace(/-/g, ':') + 'Z');
+    for (let k = 0; k < 60 && !rawFile; k++) {
+      const st = Number.isFinite(t0) ? new Date(t0 + k * 1000).toISOString().replace(/[:.]/g, '-').slice(0, 19) : stamp;
+      const nb = (voice || eng.id) + '_' + slug(text) + '_' + st + seedSuffix;
+      const finalP = path.join(OUT_DIR, nb + '.wav'), rawP = path.join(OUT_DIR, nb + (withFx ? '_raw.wav' : '.wav'));
+      let claimedFinal = false;
+      try {
+        if (withFx) { fs.closeSync(fs.openSync(finalP, 'wx')); claimedFinal = true; }
+        const fd = fs.openSync(rawP, 'wx');
+        if (!withFx && fs.existsSync(path.join(OUT_DIR, nb + '_raw.wav'))) {   // a base names exactly one take: a retained _raw of an earlier failed effect take is not this dry take's upstream
+          try { fs.closeSync(fd); } catch (_) {} try { fs.unlinkSync(rawP); } catch (_) {}
+          const ee = new Error('base taken'); ee.code = 'EEXIST'; throw ee;
+        }
+        try { fs.writeFileSync(fd, rawBuf); } catch (e) { try { fs.closeSync(fd); } catch (_) {} try { fs.unlinkSync(rawP); } catch (_) {} throw e; }
+        fs.closeSync(fd);
+        named_base = nb; rawFile = rawP; finalFile = withFx ? finalP : rawP; placeholder = claimedFinal ? finalP : null;
+      } catch (e) {
+        if (claimedFinal) { try { fs.unlinkSync(finalP); } catch (_) {} }
+        if (!e || e.code !== 'EEXIST') return { error: 'could not write the take (' + ((e && (e.code || e.message)) || 'error') + ')' };
+      }
+    }
+    if (!rawFile) return { error: 'could not find a free file name for the take' };
+  }
 
-  let finalFile = rawFile;
   let chain = null;
-  if (effect || hasRack) {
+  if (withFx) {
     try {
       chain = hasRack ? rackBuilt : soundFx.buildChain({ effect, strength: typeof strength === 'number' ? strength : 0.5 });
-      finalFile = path.join(OUT_DIR, named_base + '.wav');
       await runFfmpeg(rawFile, finalFile, chain);
+      placeholder = null;
     } catch (e) {
+      if (placeholder) { try { fs.unlinkSync(placeholder); } catch (_) {} placeholder = null; }
+      finalFile = rawFile;
       // Keep the unprocessed take rather than losing the generation to a filter problem.
+      // That plain take is what the user gets: it is the delivered file, so it is marked (Art. 50(2)).
+      let markedRaw; try { markedRaw = require('./marking').flagOf(await require('./marking').markOutput(rawFile, 'audio')); } catch (_) { markedRaw = require('./marking').flagOf(null); }
+      try { require('./records').appendRecord({ kind: 'audio', path: rawFile, workflow: eng.id, prompt: String(text), seed: respSeed, parent: null, category: 'speech', marked: markedRaw }); } catch (_) { /* a failing record never fails a take */ }
       return { error: 'effect failed (the plain take was kept): ' + e.message,
-               file: path.basename(rawFile), url: '/vo/' + path.basename(rawFile) };
+               file: path.basename(rawFile), url: '/vo/' + path.basename(rawFile), marked: markedRaw };
     }
   }
 
   // F1.4: the final take loses its trailing silence once (keeps ~0.2 s). `_raw` is never touched; a dry take has no `_raw`, its one file IS the final take.
   try { require('./wav-trim').trimFile(finalFile); } catch (_) { /* trimming never fails a take */ }
   try { require('./wav-trim').stripFile(finalFile); } catch (_) { /* stripping never fails a take (an ffmpeg-made file gets its LIST chunk back from the encoder) */ }
+  // Art. 50(2): mark the FINAL bytes (after trim + strip: both change them); the `_raw.wav` of an effect chain stays an intermediate.
+  // A CrispASR take already carries its own C2PA manifest: markOutput keeps it as an ingredient by itself.
+  // An effect/rack take is a separate file: its CrispASR source (the hidden _raw.wav) is the upstream whose manifest must survive as an ingredient.
+  let marked; try { marked = require('./marking').flagOf(await require('./marking').markOutput(finalFile, 'audio', finalFile !== rawFile ? { upstream: rawFile } : undefined)); } catch (_) { marked = require('./marking').flagOf(null); }
+  try { require('./records').appendRecord({ kind: 'audio', path: finalFile, workflow: eng.id, prompt: String(text), seed: respSeed, parent: null, category: 'speech', marked }); } catch (_) { /* a failing record never fails a take */ }
   const bytes = fs.statSync(finalFile).size;
+  // the marked file carries extra RIFF chunks (C2PA): the length comes from the `data` chunk, not from the file size (old formula as the fallback)
+  let dataBytes = bytes - 44;
+  try {
+    const wb = fs.readFileSync(finalFile);
+    if (wb.length >= 12 && wb.toString('latin1', 0, 4) === 'RIFF' && wb.toString('latin1', 8, 12) === 'WAVE') {
+      for (let p = 12; p + 8 <= wb.length; p += 8 + wb.readUInt32LE(p + 4) + (wb.readUInt32LE(p + 4) & 1)) {
+        if (wb.toString('latin1', p, p + 4) === 'data') { dataBytes = Math.min(wb.readUInt32LE(p + 4), wb.length - p - 8); break; }
+      }
+    }
+  } catch (_) { dataBytes = bytes - 44; }
   return {
     ok: true,
+    marked,
     file: path.basename(finalFile),
     url: '/vo/' + path.basename(finalFile),
     bytes,
-    seconds: Math.round((bytes - 44) / (24000 * 2) * 100) / 100,  // 24 kHz mono PCM16
+    seconds: Math.round(dataBytes / (24000 * 2) * 100) / 100,  // 24 kHz mono PCM16
     effect: effect || null,
     filter: chain ? chain.filter : null,
     steps: chain ? chain.steps.map(s => s.id) : [],
@@ -811,8 +878,12 @@ function takeLabel(file) {
 function listTakes(limit) {
   try {
     const all = fs.readdirSync(OUT_DIR)
-      .filter(f => f.endsWith('.wav') && !f.endsWith('_raw.wav'))
-      .map(f => { const st = fs.statSync(path.join(OUT_DIR, f)); return { file: f, url: '/vo/' + f, bytes: st.size, mtime: st.mtimeMs, label: takeLabel(f) }; })
+      .filter(f => !f.startsWith('.') && f.endsWith('.wav'))
+      // r5: a <x>_raw.wav is listed only when no <x>.wav exists at all (the delivered plain take of a failed effect); while an effect runs the 0-byte <x>.wav placeholder exists, so the raw stays hidden
+      .filter(f => !f.endsWith('_raw.wav') || !fs.existsSync(path.join(OUT_DIR, f.slice(0, -8) + '.wav')))
+      .map(f => { const st = fs.statSync(path.join(OUT_DIR, f)); return { file: f, url: '/vo/' + f, bytes: st.size, mtime: st.mtimeMs, label: takeLabel(f.endsWith('_raw.wav') ? f.slice(0, -8) + '.wav' : f), _empty: st.size === 0 }; })
+      .filter(t => !t._empty)   // r5: the empty placeholder (a running effect take, or one a crash left) is not a take
+      .map(t => { delete t._empty; return t; })
       .sort((a, b) => b.mtime - a.mtime);
     return typeof limit === 'number' ? all.slice(0, limit) : all;
   } catch (_) { return []; }
@@ -843,4 +914,4 @@ module.exports = { health, listVoices, listVoice, listEffects, speak, readOut, l
                    // VO1b
                    settingsView, validateSettings, applySettings, defaultInstallRoot, NEEDS_CRISPASR, invalidateFreeSpace,
                    dispatcherStatus, dispatcherSync, dispatcherRestart, dispatcherStop, dispatcherShutdown,
-                   _test: { resetShutdown: () => { disp.shut = false; disp.userStopped = false; disp.stopPort = null; }, clearFreeCache: () => freeCache.clear(), setLogDir: d => { LOG_DIR = d; }, setHealthTimeout: n => { HEALTH_TIMEOUT_MS = n; }, setDispatcherScript: p => { DISPATCHER_SCRIPT = p || path.join(__dirname, 'voice-dispatcher.js'); }, childPid: () => (disp.child ? disp.child.pid : null) } };
+                   _test: { resetWatermarkNote: () => { wmNoted = false; }, resetShutdown: () => { disp.shut = false; disp.userStopped = false; disp.stopPort = null; }, clearFreeCache: () => freeCache.clear(), setLogDir: d => { LOG_DIR = d; }, setHealthTimeout: n => { HEALTH_TIMEOUT_MS = n; }, setDispatcherScript: p => { DISPATCHER_SCRIPT = p || path.join(__dirname, 'voice-dispatcher.js'); }, childPid: () => (disp.child ? disp.child.pid : null) } };

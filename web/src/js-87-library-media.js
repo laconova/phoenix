@@ -280,6 +280,28 @@
             useBtns.push(useBtn);
             bar.appendChild(useBtn);
             bar.appendChild(actionBtn('Mesh it', async function () { if (await useImage(rec.path)) await deps.postAction('image_to_3d', {}); }));
+            // v1.10.2 C: the paid cloud route - the ONE shared dialog (js-89, openMeshyDialog) shows the options, the price and the balance; hidden on a phone
+            const meshyOpen = deps.openMeshy || (typeof window !== 'undefined' && window.__meshyI2d && typeof openMeshyDialog === 'function' ? openMeshyDialog : null);   // only on the real page (js-89 wired itself)
+            const onPhone = typeof window !== 'undefined' && !!(window.__remoteUi && typeof window.__remoteUi.isRemote === 'function' && window.__remoteUi.isRemote());
+            if (meshyOpen && !onPhone) bar.appendChild(actionBtn('Meshy', function () { meshyOpen({ image: rec.path, origin: 'library' }); return Promise.resolve(); }, 'Meshy → 3D: make a 3D model from this image with Meshy (cloud, spends credits - you see the price first)'));
+          }
+          const mkSt = typeof markState === 'function' ? markState(rec) : 'unknown';
+          const mkNot = mkSt === 'not-marked';   // M3b: the output lost (or never got) its AI marking: badge + Mark again
+          if (mkSt === 'audio-not-marked' || mkSt === 'too-quiet') {   // r3: honest badge, no Mark again (it could not change anything)
+            const qb = el('span', 'mk-badge', mkSt === 'too-quiet' ? 'too quiet or sparse to watermark — signed' : 'audio not marked');
+            qb.setAttribute('title', mkSt === 'too-quiet' ? 'The audio is too quiet or too sparse (mostly silence) to carry the watermark; it is signed (EU AI Act Art. 50).' : 'The audio track could not carry the watermark, it is too quiet or too sparse (mostly silence); the video watermark and the signature are in place.');
+            t.appendChild(qb);
+          }
+          if (mkNot) {
+            const badge = el('span', 'mk-badge', 'not marked');
+            badge.setAttribute('title', 'Missing its AI marking (EU AI Act Art. 50). Mark again adds the watermark and the signature.');
+            t.appendChild(badge);
+            bar.appendChild(actionBtn('Mark again', async function () {
+              useStatus.textContent = 'Marking\u2026';
+              const r = await markAgain(rec.path);
+              if (r && r.ok) { if (ctx && ctx.reload) await ctx.reload(); else { useStatus.textContent = ''; if (badge.parentNode) badge.parentNode.removeChild(badge); } }
+              else useStatus.textContent = markAgainError(r);
+            }, 'Mark again'));
           }
           if (rec.kind === 'video' && rec.url) bar.appendChild(actionBtn('View', function () { stopInline(); const ov = deps.openVideo || api.openVideo; if (ov) ov(rec); return Promise.resolve(); }, 'View in the Video tab'));   // v1.10 VP1
           if (rec.url) {
@@ -291,7 +313,7 @@
             bar.appendChild(a);
           }
           t.appendChild(bar);
-          if (rec.kind !== 'video') t.appendChild(useStatus);   // F6.4: below the button bar, not squeezed into it (the space is reserved in CSS)
+          if (rec.kind !== 'video' || mkNot) t.appendChild(useStatus);   // F6.4: below the button bar, not squeezed into it (the space is reserved in CSS)
           return t;
         }
         // <l1-library> group key of a record: category, else the folder after output/, i2i -> edits, upload -> imported, else other
@@ -564,6 +586,26 @@
       imagesTab.onPlay = function () { videoTab.pause(); };   // F2
       if (typeof videoTab !== 'undefined') videoTab.onPlay = function () { imagesTab.stopPlayback(); };   // R3-M2: and the other way round
       imagesTab.openVideo = function (rec) { setArtifact({ slot: 'video', url: rec.url, path: rec.path, fps: rec.fps, source: 'library' }); };   // v1.10 VP1: a video tile's View button
+      // <v1102-kffit>
+      // F3: the image workflow that takes n references (from the registry list the storyboard view carries) — named in the "too many references" row
+      function kfFit(n, list, deps, activeId) {
+        const cands = (Array.isArray(list) ? list : []).filter(function (w) { return w && Number(w.max_refs) >= n && w.id !== activeId; });
+        function installed(id) {
+          if (!deps || deps.reachable !== true) return null;
+          return !!(deps.deps && Object.prototype.hasOwnProperty.call(deps.deps, id) && deps.deps[id] && deps.deps[id].ready === true);
+        }
+        let first = null;
+        for (let i = 0; i < cands.length; i++) {
+          const f = { id: cands[i].id, label: cands[i].label || cands[i].id, max: Number(cands[i].max_refs), installed: installed(cands[i].id) };
+          if (f.installed !== false) return f;
+          if (!first) first = f;
+        }
+        return first;
+      }
+      function kfFitText(fit, n) {
+        return fit.label + ' takes up to ' + fit.max + ' references' + (fit.installed !== false ? '.' : ' — install it in Library ▸ Workflows first.');
+      }
+      // </v1102-kffit>
       // <v1-storyboard> Storyboard workbench (v1.10 V1 + V1b-2): preview with the ① References / ② Keyframe / ③ Clip switch and a
       // client-side animatic, the inspector (shot form) on the right, the filmstrip (width ~ duration, status dots) and the Voice + SFX
       // lanes underneath. Loaded when the tab is opened and after each action (from the route response, no polling). All text via
@@ -699,6 +741,21 @@
         }
         let curRoot = null;
         let lastData = null;                // the newest board the server sent
+        let kfDepsVal = null, kfDepsBoard = null, kfDepsSeen = false, kfDepsSeq = 0;   // F3: GET /workflows/deps, read lazily (only when a too-many shot is shown), cached for the open board; a failed read = unknown
+        function kfDepsSync(data) {   // the board-identity part: a different board drops the cached deps and invalidates a pending request (called by every board render)
+          const bid = data && data.board && data.board.id;
+          if (kfDepsBoard !== bid) { kfDepsBoard = bid; kfDepsVal = null; kfDepsSeen = false; kfDepsSeq++; }
+          return bid;
+        }
+        function kfDepsFor(data) {
+          const bid = kfDepsSync(data);
+          if (!kfDepsSeen) {
+            kfDepsSeen = true; const my = ++kfDepsSeq;
+            let p = null; try { p = deps.fetch('/workflows/deps'); } catch (_) { p = null; }
+            Promise.resolve(p).then(function (r) { return r && r.ok ? r.json() : null; }).catch(function () { return null; }).then(function (j) { if (my === kfDepsSeq && kfDepsBoard === bid) { kfDepsVal = j || null; if (lastData) render(lastData); } });
+          }
+          return kfDepsVal;
+        }
         let errText = '';
         let taById = new Map();             // shot id -> the prompt <textarea> currently shown
         const pendingDur = new Map();       // shot id -> the duration the user typed and that has not left the queue yet
@@ -2168,6 +2225,23 @@
             if (kfTooMany) c.appendChild(el('div', 'sb-hint sb-kfhint', kfWhy));
             else if (nref && kf.mode === 'img2img') c.appendChild(el('div', 'sb-hint sb-kfhint', (kf.label || 'The active image workflow') + ' only restyles one reference — for edits switch the image workflow to Flux Klein.'));
             else if (nref && kf.mode === 'none') c.appendChild(el('div', 'sb-hint sb-kfhint', kfWhy));
+            const fit = (kfTooMany && typeof kfFit === 'function') ? kfFit(nref, kf.ref_workflows, kfDepsFor(data), kf.workflow) : null;   // kfFit: the pure block above (page scope)
+            if (fit) {   // F3: name the workflow that fits; one click makes it the active one
+              const row = el('div', 'sb-kffit'); row.setAttribute('role', 'status');
+              const tx = el('span', null, kfFitText(fit, nref)); row.appendChild(tx);
+              if (fit.installed !== false) {
+                const swb = el('button', 'btn btn-secondary btn-sm', 'Use ' + fit.label); swb.setAttribute('type', 'button'); swb.setAttribute('data-act', 'kf-switch'); swb.setAttribute('data-workflow', fit.id);
+                swb.addEventListener('click', function () {
+                  swb.disabled = true;
+                  Promise.resolve(deps.fetch('/workflows', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ stage: 'image', id: fit.id }) }))
+                    .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j) { return { ok: !!r.ok, j: j || {} }; }); })
+                    .then(function (x) { if (x.ok) { refreshNow(); if (typeof refreshEnginePickers === 'function') refreshEnginePickers(); } else { tx.textContent = x.j.error || 'Could not switch the workflow.'; swb.disabled = false; } })
+                    .catch(function () { tx.textContent = 'Phoenix is not reachable — not switched.'; swb.disabled = false; });
+                });
+                row.appendChild(swb);
+              }
+              c.appendChild(row);
+            }
           }
           return c;
         }
@@ -2402,6 +2476,7 @@
           const shots = (data && Array.isArray(data.shots)) ? data.shots : [];
           const prevEls = fEl, prevDesc = fDesc, prevTa = taById, prevData = renderedData;
           const rBid = boardOf(data).id || '';
+          kfDepsSync(data);   // F3 (GPT r2 #2): a board switch invalidates a pending deps request even when this board has no too-many shot
           let back = null;   // coming back to a board that was parked: its typed text is still there
           if (curBoardId !== null && rBid !== curBoardId) {
             if (prevData && (boardOf(prevData).id || '') === curBoardId) { parked.set(curBoardId, { data: prevData, fEl: prevEls, fDesc: prevDesc, ta: prevTa }); if (parked.size > 8) parked.delete(parked.keys().next().value); }
@@ -2760,6 +2835,26 @@ const storyboardTab = makeStoryboardTab({ fetch: function (u, o) { return fetch(
               a.setAttribute('preload', 'none');
               a.setAttribute('src', String(it.url));
               row.appendChild(a);
+              const mkSa = typeof markState === 'function' ? markState(it) : 'unknown';
+              if (mkSa === 'too-quiet' || mkSa === 'audio-not-marked') {   // r3: honest badge, no Mark again
+                const qb = el('span', 'mk-badge', mkSa === 'too-quiet' ? 'too quiet or sparse to watermark — signed' : 'audio not marked');
+                qb.setAttribute('title', mkSa === 'too-quiet' ? 'The audio is too quiet or too sparse (mostly silence) to carry the watermark; it is signed (EU AI Act Art. 50).' : 'The audio track could not carry the watermark, it is too quiet or too sparse (mostly silence); the video watermark and the signature are in place.');
+                row.appendChild(qb);
+              }
+              if (mkSa === 'not-marked') {   // M3b: badge + Mark again (the server's error text goes in the status span)
+                const badge = el('span', 'mk-badge', 'not marked');
+                badge.setAttribute('title', 'Missing its AI marking (EU AI Act Art. 50). Mark again adds the watermark and the signature.');
+                const mb = el('button', 'btn btn-secondary btn-sm', 'Mark again');
+                mb.setAttribute('type', 'button'); mb.setAttribute('data-mark-again', '');
+                const st = el('span', 'lib-mk-status');
+                mb.addEventListener('click', async function () {
+                  st.textContent = 'Marking\u2026'; mb.disabled = true;
+                  const r = await markAgain(it.path);
+                  if (r && r.ok) { st.textContent = ''; if (badge.parentNode) badge.parentNode.removeChild(badge); if (mb.parentNode) mb.parentNode.removeChild(mb); await load(listUrl, openUrl, openBody, root, emptyText); }
+                  else { st.textContent = markAgainError(r); mb.disabled = false; }
+                });
+                row.appendChild(badge); row.appendChild(mb); row.appendChild(st);
+              }
               listBox.appendChild(row);
             });
             shown = Math.min(items.length, shown + PAGE);
